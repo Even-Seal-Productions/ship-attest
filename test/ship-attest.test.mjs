@@ -309,6 +309,27 @@ test('a clean rebase keeps the attestation; a conflict-resolved rebase loses it'
   assert.match(r.err, /re-run \/myship/);
 });
 
+test('a rebase that auto-resolves a clash (-X theirs) runs no commit hook, keeps the old trailer, and does not verify', () => {
+  // The hook-respecting way to make an unattested commit: git runs no commit hook for a
+  // rebase pick it resolves itself, so this is what CI is there to catch.
+  const dir = newRepo();
+  write(dir, 'shared.txt', '1\n2\n3\n');
+  git(dir, 'add', 'shared.txt');
+  attest(dir, 'stage', '--findings', 'none');
+  git(dir, 'commit', '-q', '-m', 'shared');
+  const root = head(dir);
+  git(dir, 'checkout', '-q', '-b', 'up', root);
+  assert.equal(shipCommit(dir, 'shared.txt', '1\nTWO-up\n3\n').code, 0);
+  git(dir, 'checkout', '-q', '-b', 'mine', root);
+  assert.equal(shipCommit(dir, 'shared.txt', '1\nTWO-mine\n3\nfour\n').code, 0);
+  const r = sh(dir, 'git', ['rebase', '-q', '-X', 'ours', 'up']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(git(dir, 'log', '-1', '--format=%B'), /Ship-Attest:/, 'the old trailer rode along');
+  const v = verify(dir, 'up..HEAD');
+  assert.equal(v.code, 1);
+  assert.match(v.err, /re-run \/myship/);
+});
+
 test('clean merges need no attestation; a merge with its own changes does', () => {
   const dir = newRepo();
   const base = head(dir);
