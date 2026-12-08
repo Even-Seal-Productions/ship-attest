@@ -559,6 +559,7 @@ test('the reusable workflow checks out this repo at its own commit, holds no sec
   assert.doesNotMatch(wf, /^\s*secrets:|secrets\.[A-Za-z]/m, 'no secrets declared or read');
   assert.match(wf, /node \.ship-attest-checker\/ship-attest\.mjs ci/);
   assert.ok(wf.indexOf('Pin the checker') < wf.indexOf('actions/checkout'), 'an empty sha stops the job before checkout could fall back to the default branch');
+  for (const u of wf.match(/^\s+(?:- )?uses: [^\s]+/gm)) assert.match(u, /@[0-9a-f]{40}$/, `${u}: every action pinned by commit`);
   const setups = wf.split('actions/setup-node').slice(1);
   assert.equal(setups.length, 2);
   for (const s of setups) assert.match(s.slice(0, 200), /package-manager-cache: false/, 'a pnpm repo has no pnpm on the runner');

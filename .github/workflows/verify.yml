@@ -42,28 +42,28 @@ jobs:
         run: printf '%s\n' "$CALLER_ENV" >> "$GITHUB_ENV"
         env:
           CALLER_ENV: ${{ inputs.env }}
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       # The checker at the exact commit of this workflow file (the caller's @v1 resolved).
       - name: Check out the checker
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Even-Seal-Productions/ship-attest
           ref: ${{ job.workflow_sha }}
           path: .ship-attest-checker
           persist-credentials: false
-      # v5 turns on dependency caching when package.json names a package manager, then fails
+      # setup-node (v5+) turns on dependency caching when package.json names a package manager, then fails
       # looking for pnpm or yarn. The verifier installs nothing, so it stays off.
       - if: inputs.node-version-file != ''
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: ${{ inputs.node-version-file }}
           package-manager-cache: false
       - if: inputs.node-version-file == ''
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
           package-manager-cache: false
