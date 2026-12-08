@@ -9,7 +9,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, chmodSync, rmSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, chmodSync, rmSync, existsSync, realpathSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -740,6 +740,41 @@ test('the caller reads the Node version from .nvmrc where the repo has one, else
   assert.equal(inst(pinned).code, 0);
   assert.match(read(pinned, '.github/workflows/ship-attest.yml'), /\n {6}node-version-file: \.nvmrc\n/);
   assert.equal(inst(pinned, '--check').code, 0);
+});
+
+// A kit of its own: the working copy's installer and checker, committed, so a pin has a clean commit to name.
+function kitCopy() {
+  const kit = tmp('ship-attest-kit-');
+  for (const f of ['install-repo.sh', 'ship-attest.mjs', '.github/workflows/verify.yml']) write(kit, f, read(ROOT, f));
+  cpSync(join(ROOT, 'templates'), join(kit, 'templates'), { recursive: true });
+  git(kit, 'init', '-q', '-b', 'main');
+  git(kit, 'add', '-A');
+  git(kit, 'commit', '-q', '--no-verify', '-m', 'kit');
+  return kit;
+}
+
+test('--pin calls verify.yml by commit, a re-run keeps the pin, and --check accepts it', () => {
+  const kit = kitCopy();
+  const pinInst = (dir, ...args) => sh(dir, 'bash', [join(kit, 'install-repo.sh'), dir, ...args], { env: { SHIP_ATTEST_HOME: kit } });
+  const dir = bareRepo('ship-attest-pin-', { '.github/workflows/ci.yml': 'name: ci\n' });
+  const first = pinInst(dir, '--pin');
+  assert.equal(first.code, 0);
+  assert.match(first.out, /not on the remote yet/);
+  const sha = git(kit, 'rev-parse', 'HEAD');
+  const ver = sh(kit, 'node', [join(kit, 'ship-attest.mjs'), '--version']).out.trim().replace('ship-attest ', 'v');
+  const pinned = `uses: Even-Seal-Productions/ship-attest/.github/workflows/verify.yml@${sha} # ${ver}`;
+  const wf = () => read(dir, '.github/workflows/ship-attest.yml');
+  assert.ok(wf().includes(pinned), 'pinned by commit, release named');
+  assert.ok(!wf().includes(CALL), 'no moving tag left');
+  assert.equal(pinInst(dir, '--check').code, 0);
+  assert.equal(pinInst(dir).code, 0);
+  assert.ok(wf().includes(pinned), 'a plain re-run keeps the pin');
+  writeFileSync(join(kit, 'ship-attest.mjs'), `${read(kit, 'ship-attest.mjs')}\n// edit\n`);
+  const dirty = pinInst(dir);
+  assert.equal(dirty.code, 2);
+  assert.match(dirty.err, /uncommitted changes to the checker/);
+  writeFileSync(join(dir, '.github/workflows/ship-attest.yml'), wf().replace(sha, 'f'.repeat(39)));
+  assert.match(pinInst(dir, '--check').out, /does not call verify\.yml@v1/);
 });
 
 test("install-repo.sh narrows a pre-1.2.0 [bot] exemption and keeps the repo's other entries; --check flags one left", () => {

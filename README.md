@@ -42,7 +42,7 @@ git clone https://github.com/Even-Seal-Productions/ship-attest ~/code/ship-attes
 ## Install in a repo
 
 ```
-~/code/ship-attest/install-repo.sh <repo> [--branches "dev, main"] [--runner <runs-on>] [--env KEY=VALUE]
+~/code/ship-attest/install-repo.sh <repo> [--branches "dev, main"] [--runner <runs-on>] [--env KEY=VALUE] [--pin]
 cd <repo> && lefthook install
 ~/code/ship-attest/install-repo.sh <repo> --check
 ```
@@ -54,7 +54,8 @@ The same command converts a repo that vendored the checker (1.2.x and earlier).
 - The CI workflow becomes the caller, and the old workflow's branches and runner carry over.
 - The installer prints every line of the old workflow that the caller drops.
 - A caller marked `# ship-attest: repo-managed` is never rewritten.
-- `--check` still requires the `@v1` call and refuses any `secrets:`.
+- `--check` still requires the `@v1` call (or a commit pin) and refuses any `secrets:`.
+- **`--pin`** is for a repo whose own rules pin every action by commit (DropShop). The caller names this checkout's commit, `verify.yml@<sha> # v1.x.y`, instead of `@v1`. A re-run keeps the pin and moves it to the current checkout, which is how a pinned repo takes a release. Moving `v1` does not roll it back; re-run the installer from the older tag instead.
 
 **The required status check is renamed.** A reusable workflow reports `ship-attest / ship-attest`, not `ship-attest`. Branch protection that requires the old name must be changed to the new one in the same change, or merges block.
 

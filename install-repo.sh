@@ -7,7 +7,7 @@
 # Usage:
 #   install-repo.sh <repo-dir> [--header <file>] [--enforce-from <ISO>] [--ci auto|yes|no]
 #                              [--branches "dev, main"] [--runner <runs-on value>]
-#                              [--env KEY=VALUE]... [--agents auto|yes|no]
+#                              [--env KEY=VALUE]... [--pin] [--agents auto|yes|no]
 #   install-repo.sh <repo-dir> --check      exit 1 unless the repo matches what this writes
 #
 #   --branches  which branch pushes run the CI check. Default: every branch ('**'), because a
@@ -21,6 +21,10 @@
 #   conversion from the vendored (pre-1.3) workflow carries its branches and runner over.
 #   A repo whose CI rules need more edits the caller and adds `# ship-attest: repo-managed`;
 #   the installer then never rewrites it, and --check still requires the @v1 call and no secrets.
+#   --pin       call verify.yml at this checkout's commit (`@<sha> # v1.x.y`) instead of the
+#               moving `@v1`, for a repo whose CI rules pin every action by commit. Such a repo
+#               moves to a new release by re-running the installer (a re-run keeps --pin);
+#               moving `v1` back does not roll it back.
 #   --agents    write .cursor/rules/myship.mdc (the /myship steps for agents without /myship).
 #               auto = only where the repo already has .cursor/. An existing file is kept.
 #
@@ -45,7 +49,10 @@ KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$KIT/ship-attest.mjs"
 STUB="$KIT/templates/stub.mjs"
 MARK='ship-attest-stub-begin'
-CALL='uses: Even-Seal-Productions/ship-attest/.github/workflows/verify.yml@v1'
+USES='uses: Even-Seal-Productions/ship-attest/.github/workflows/verify.yml@'
+CALL="${USES}v1"
+# The call --check accepts: the moving v1, or a commit pin (written by --pin).
+CALL_RE='^ *uses: Even-Seal-Productions/ship-attest/\.github/workflows/verify\.yml@(v1|[0-9a-f]{40}( # v1\.[0-9]+\.[0-9]+)?)[[:space:]]*$'
 WF_MANAGED='# ship-attest: repo-managed'
 MAJOR="$(SA_SRC="$SRC" node --input-type=module -e 'const { MAJOR } = await import(process.env.SA_SRC); console.log(MAJOR)')"
 
@@ -57,7 +64,7 @@ REPO="$1"; shift
 REPO="$(cd "$REPO" && pwd)"
 git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not a git work tree: $REPO"
 
-HEADER="" ENFORCE="" CI="auto" BRANCHES="" RUNNER="" AGENTS="auto" CHECK=0 ENVS=()
+HEADER="" ENFORCE="" CI="auto" BRANCHES="" RUNNER="" AGENTS="auto" CHECK=0 ENVS=() PIN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --header) HEADER="$2"; shift 2 ;;
@@ -66,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --branches) BRANCHES="$2"; shift 2 ;;
     --runner) RUNNER="$2"; shift 2 ;;
     --env) [[ "$2" == *=* ]] || die "--env needs KEY=VALUE: $2"; ENVS+=("$2"); shift 2 ;;
+    --pin) PIN=1; shift ;;
     --agents) AGENTS="$2"; shift 2 ;;
     --check) CHECK=1; shift ;;
     *) die "unknown option: $1" ;;
@@ -118,7 +126,7 @@ if [[ $CHECK -eq 1 ]]; then
     wrongmajor) fail "$CFG is for another ship-attest major than $MAJOR" ;;
   esac
   if [[ -f "$WF" ]]; then
-    grep -qF -- "$CALL" "$WF" || fail "$WF does not call verify.yml@v1; re-run install-repo.sh"
+    grep -qE -- "$CALL_RE" "$WF" || fail "$WF does not call verify.yml@v1 (or a commit pin); re-run install-repo.sh"
     ! grep -qE '^[[:space:]]*secrets:' "$WF" || fail "$WF passes secrets to the check; it needs none, remove them"
     ! grep -qF 'scripts/ship-attest.mjs' "$WF" || fail "$WF still runs a vendored checker; re-run install-repo.sh"
   fi
@@ -209,8 +217,8 @@ fi
 has_wf=0
 if compgen -G "$REPO/.github/workflows/*.y*ml" >/dev/null; then has_wf=1; fi
 if [[ "$CI" == "yes" || ( "$CI" == "auto" && $has_wf -eq 1 ) ]]; then
-  if [[ -f "$WF" ]] && grep -qF -- "$WF_MANAGED" "$WF" && grep -qF -- "$CALL" "$WF"; then
-    echo "  OK    .github/workflows/ship-attest.yml is repo-managed (kept; --check requires the @v1 call and no secrets)"
+  if [[ -f "$WF" ]] && grep -qF -- "$WF_MANAGED" "$WF" && grep -qE -- "$CALL_RE" "$WF"; then
+    echo "  OK    .github/workflows/ship-attest.yml is repo-managed (kept; --check requires the verify.yml call and no secrets)"
   else
     # Flags win; otherwise the installed workflow's values (a caller's or a vendored-era one's); otherwise defaults.
     if [[ -z "$BRANCHES" && -f "$WF" ]]; then
@@ -222,11 +230,23 @@ if [[ "$CI" == "yes" || ( "$CI" == "auto" && $has_wf -eq 1 ) ]]; then
     if [[ ${#ENVS[@]} -eq 0 && -f "$WF" ]]; then
       while IFS= read -r l; do [[ -n "$l" ]] && ENVS+=("$l"); done < <(awk '/^      env: \|$/ {on=1; next} on && /^        / {sub(/^        /, ""); print; next} {on=0}' "$WF")
     fi
+    # A re-run keeps a commit pin (moved to this checkout's commit: that is how a pinned repo upgrades).
+    if [[ $PIN -eq 0 && -f "$WF" ]] && grep -qE "${USES//./\\.}[0-9a-f]{40}" "$WF"; then PIN=1; fi
     [[ -n "$BRANCHES" ]] || BRANCHES="'**'"
     [[ -n "$RUNNER" ]] || RUNNER="ubuntu-latest"
     TPL="$(cat "$KIT/templates/caller.yml")"
     TPL="${TPL//__BRANCHES__/$BRANCHES}"
     TPL="${TPL//__RUNNER__/$RUNNER}"
+    if [[ $PIN -eq 1 ]]; then
+      # The pin names a commit, so what CI runs must be that commit, not edits on top of it.
+      git -C "$KIT" diff --quiet HEAD -- ship-attest.mjs .github/workflows/verify.yml \
+        || die "--pin: $KIT has uncommitted changes to the checker; pin a released commit"
+      PIN_SHA="$(git -C "$KIT" rev-parse HEAD)"
+      [[ -n "$(git -C "$KIT" branch -r --contains "$PIN_SHA" 2>/dev/null)" ]] \
+        || echo "  WARN  pinned commit ${PIN_SHA:0:7} is not on the remote yet; CI cannot run it until it is pushed"
+      PIN_VER="$(node "$SRC" --version | sed 's/^ship-attest /v/')"
+      TPL="${TPL//$CALL/${USES}${PIN_SHA} # ${PIN_VER}}"
+    fi
     # A repo that pins Node in .nvmrc gets setup-node reading it (some repos' own CI guards refuse
     # any setup-node that does not); otherwise the verify workflow's Node 24.
     [[ -f "$REPO/.nvmrc" ]] && TPL+=$'\n      node-version-file: .nvmrc'
