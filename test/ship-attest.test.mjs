@@ -549,15 +549,16 @@ test('the CI step judges by the config from BEFORE the push with the checker it 
   assert.equal(run({ GITHUB_EVENT_NAME: 'pull_request', PR_BASE: base, PR_HEAD: head(dir) }).code, 1, 'pull request');
   const none = run({ GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_BEFORE: base, CHECKER_SHA: '' });
   assert.equal(none.code, 1, 'no checker commit: refused, not guessed');
-  assert.match(none.out, /no job_workflow_sha/);
+  assert.match(none.out, /no job\.workflow_sha/);
 });
 
 test('the reusable workflow checks out this repo at its own commit, holds no secrets and writes nothing', () => {
   const wf = readFileSync(join(ROOT, '.github/workflows/verify.yml'), 'utf8');
-  assert.match(wf, /repository: Even-Seal-Productions\/ship-attest\n\s+ref: \$\{\{ github\.job_workflow_sha \}\}/);
+  assert.match(wf, /repository: Even-Seal-Productions\/ship-attest\n\s+ref: \$\{\{ job\.workflow_sha \}\}/);
   assert.match(wf, /^permissions:\n {2}contents: read\n/m);
   assert.doesNotMatch(wf, /^\s*secrets:|secrets\.[A-Za-z]/m, 'no secrets declared or read');
   assert.match(wf, /node \.ship-attest-checker\/ship-attest\.mjs ci/);
+  assert.ok(wf.indexOf('Pin the checker') < wf.indexOf('actions/checkout'), 'an empty sha stops the job before checkout could fall back to the default branch');
   const setups = wf.split('actions/setup-node').slice(1);
   assert.equal(setups.length, 2);
   for (const s of setups) assert.match(s.slice(0, 200), /package-manager-cache: false/, 'a pnpm repo has no pnpm on the runner');

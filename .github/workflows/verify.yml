@@ -31,6 +31,12 @@ jobs:
     # A runaway backstop; the check itself takes seconds.
     timeout-minutes: 5
     steps:
+      # job.workflow_sha is this file's own commit (the github context is the caller's). Without it,
+      # checkout would silently take the default branch, so stop before any checkout.
+      - name: Pin the checker
+        run: '[ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job.workflow_sha; refusing to guess the checker"; exit 1; }'
+        env:
+          CHECKER_SHA: ${{ job.workflow_sha }}
       - name: Export the caller's environment
         if: inputs.env != ''
         run: printf '%s\n' "$CALLER_ENV" >> "$GITHUB_ENV"
@@ -46,7 +52,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: Even-Seal-Productions/ship-attest
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           path: .ship-attest-checker
           persist-credentials: false
       # v5 turns on dependency caching when package.json names a package manager, then fails
@@ -66,7 +72,7 @@ jobs:
         # default branch for a new branch). Only where none has one (the install commit
         # itself) does the pushed config apply.
         run: |
-          [ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job_workflow_sha; refusing to guess the checker"; exit 1; }
+          [ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job.workflow_sha; refusing to guess the checker"; exit 1; }
           src=""
           for ref in "$PR_BASE" "$GITHUB_EVENT_BEFORE" "origin/$DEFAULT_BRANCH"; do
             case "$ref" in ""|0000000000000000000000000000000000000000|origin/) continue ;; esac
@@ -83,7 +89,7 @@ jobs:
           echo "checker: $(node .ship-attest-checker/ship-attest.mjs --version) at $CHECKER_SHA"
           node .ship-attest-checker/ship-attest.mjs ci
         env:
-          CHECKER_SHA: ${{ github.job_workflow_sha }}
+          CHECKER_SHA: ${{ job.workflow_sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
