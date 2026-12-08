@@ -641,6 +641,8 @@ test('install-repo.sh converts a vendored install: stub in, branches and runner 
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /replaced the vendored checker/);
   assert.match(r.out, /WARN {2}\.github\/workflows\/ship-attest\.yml is being rewritten[\s\S]*Repo preamble/);
+  const dropped = r.out.slice(r.out.indexOf('being rewritten'), r.out.indexOf('WROTE .github'));
+  assert.doesNotMatch(dropped, /runs-on|name: ship-attest|# from/, 'kept lines (at any indent) and comments are not reported as dropped');
   const wf = read(dir, '.github/workflows/ship-attest.yml');
   assert.match(wf, /branches: \[dev\]/);
   assert.match(wf, /\n {6}runs-on: self-hosted\n?$/);

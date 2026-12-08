@@ -257,8 +257,15 @@ if [[ "$CI" == "yes" || ( "$CI" == "auto" && $has_wf -eq 1 ) ]]; then
     mkdir -p "$REPO/.github/workflows"
     # Say what a rewrite drops: a hand-edited workflow's changes are lost unless it is repo-managed.
     if [[ -f "$WF" ]] && ! diff -q <(printf '%s\n' "$TPL") "$WF" >/dev/null; then
-      echo "  WARN  .github/workflows/ship-attest.yml is being rewritten; lines it had that the new one lacks:"
-      diff <(printf '%s\n' "$TPL") "$WF" | sed -n 's/^> /          /p' || true
+      # Compared line by line with indentation and comments ignored: what is listed did something.
+      dropped="$(awk 'NR == FNR { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); have[$0] = 1; next }
+        { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+          if (line != "" && line !~ /^#/ && !(line in have)) print "          " $0 }' <(printf '%s\n' "$TPL") "$WF")"
+      if [[ -n "$dropped" ]]; then
+        echo "  WARN  .github/workflows/ship-attest.yml is being rewritten; lines it had that the new one lacks"
+        echo "        (a vendored install's own verify steps now run inside verify.yml):"
+        printf '%s\n' "$dropped"
+      fi
     fi
     printf '%s\n' "$TPL" > "$WF"
     echo "  WROTE .github/workflows/ship-attest.yml (push: $BRANCHES; all PRs; runs-on: $RUNNER)"
