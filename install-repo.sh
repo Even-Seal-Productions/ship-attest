@@ -96,7 +96,8 @@ config_state() {
     const { SA_SRC: src, SA_CFG: cfg, SA_MODE: mode } = process.env;
     const { readFileSync, writeFileSync } = await import("node:fs");
     const { BOT_AUTHORS, MAJOR } = await import(src);
-    const raw = JSON.parse(readFileSync(cfg, "utf8"));
+    const text = readFileSync(cfg, "utf8");
+    const raw = JSON.parse(text);
     const list = raw.exemptAuthors;
     const legacy = Array.isArray(list) && list.includes("\\[bot\\]");
     if (mode !== "fix") {
@@ -107,7 +108,12 @@ config_state() {
     const out = [];
     if (legacy) { raw.exemptAuthors = list.map((s) => (s === "\\[bot\\]" ? BOT_AUTHORS : s)); out.push("bot"); }
     if (raw.major === undefined) { raw.major = MAJOR; out.push("major"); }
-    if (out.length) writeFileSync(cfg, JSON.stringify(raw, null, 2) + "\n");
+    // Adding only the major keeps the repo formatting (a formatter may lay arrays out
+    // differently from JSON.stringify): insert it before the closing brace.
+    const close = /\s*\}\s*$/;
+    if (out.join() === "major" && close.test(text) && Object.keys(raw).length > 0) {
+      writeFileSync(cfg, text.replace(close, `,\n  "major": ${MAJOR}\n}\n`));
+    } else if (out.length) writeFileSync(cfg, JSON.stringify(raw, null, 2) + "\n");
     console.log(out.join(",") || "ok");'
 }
 

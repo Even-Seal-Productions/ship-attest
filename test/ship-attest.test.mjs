@@ -776,6 +776,14 @@ function kitCopy() {
   return kit;
 }
 
+test("adding the major to .ship-attest.json keeps the repo's own formatting", () => {
+  const cfg = '{\n  "enforceFrom": "2026-12-01T00:00:00Z",\n  "exemptAuthors": ["^Renovate "]\n}\n';
+  const dir = bareRepo('ship-attest-fmt-', { '.github/workflows/ci.yml': 'name: ci\n', '.ship-attest.json': cfg });
+  assert.equal(inst(dir).code, 0);
+  assert.equal(read(dir, '.ship-attest.json'), cfg.replace('"]\n}', '"],\n  "major": 1\n}'));
+  assert.equal(inst(dir, '--check').code, 0);
+});
+
 test('--pin calls verify.yml by commit, a re-run keeps the pin, and --check accepts it', () => {
   const kit = kitCopy();
   const pinInst = (dir, ...args) => sh(dir, 'bash', [join(kit, 'install-repo.sh'), dir, ...args], { env: { SHIP_ATTEST_HOME: kit } });
