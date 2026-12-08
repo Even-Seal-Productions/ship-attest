@@ -1,0 +1,17 @@
+# ship-attest (written by Even-Seal-Productions/ship-attest install-repo.sh; re-run it to change this).
+# Re-checks on GitHub what the local pre-push hook checks: every commit in the push or pull
+# request carries a Ship-Attest trailer matching its content. Catches --no-verify, a machine
+# without the hooks, and commits made in the GitHub UI. The required status check it reports
+# is "ship-attest / ship-attest". Never give this job secrets: the verifier needs none.
+name: ship-attest
+on:
+  push:
+    branches: [__BRANCHES__]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ship-attest:
+    uses: Even-Seal-Productions/ship-attest/.github/workflows/verify.yml@v1
+    with:
+      runs-on: __RUNNER__

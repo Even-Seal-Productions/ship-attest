@@ -1,0 +1,22 @@
+# Git hooks. Install once per clone with `lefthook install`.
+# This repo attests its own commits with its own checker (not the stub other repos hold).
+pre-commit:
+  commands:
+    # Required on every machine (house rule): brew install ggshield && ggshield auth login.
+    secrets:
+      run: ggshield secret scan pre-commit
+    lint:
+      run: node --check ship-attest.mjs && node --check templates/stub.mjs && bash -n install-repo.sh
+    ship-attest:
+      run: node ship-attest.mjs pre-commit
+commit-msg:
+  commands:
+    ship-attest:
+      run: node ship-attest.mjs commit-msg {1}
+pre-push:
+  commands:
+    test:
+      run: nice -n 15 node --test --test-concurrency=1 test/ship-attest.test.mjs
+    ship-attest:
+      use_stdin: true
+      run: node ship-attest.mjs pre-push {1}

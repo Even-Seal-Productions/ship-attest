@@ -1,0 +1,65 @@
+---
+description: Before every commit, run the /myship steps and record them with ship-attest; a commit without its Ship-Attest trailer fails the commit-msg hook and the ship-attest check on GitHub
+alwaysApply: true
+---
+
+# /myship: required before every commit
+
+<!-- Written by Even-Seal-Productions/ship-attest install-repo.sh --agents. Adapt sections 2 and 3 to this repo; a re-install keeps your edits. -->
+
+Every commit in this repo carries a `Ship-Attest` trailer proving these steps ran on exactly
+that change. The commit-msg hook refuses a commit without it, the pre-push hook refuses to push
+one, and the `ship-attest` check on GitHub fails any PR or push that contains one.
+Run the steps yourself, every time, without being asked. They apply to Cursor, Claude and Codex alike.
+
+## 1. Audit
+
+Review the new and changed code before committing. Cite `file:line` for every finding.
+
+- **DRY:** duplicated code, patterns or logic that should be one helper.
+- **Bugs:** type mismatches, wrong field mappings, unhandled null/empty cases, race conditions, wrong SQL.
+- **Improvements:** N+1 queries, missing indexes, `any` casts, missing error handling.
+- **Missing tests:** every new function, endpoint and code path needs a test that fails without it.
+- **User flows:** trace each user-facing path from input to output, including the error paths.
+
+Fix every finding, Minor and Suggestion included, before going on. Leave one only if it is
+blocked (needs the user's decision or access) and say exactly what blocks it.
+
+## 2. Verify
+
+- Run this repo's checks: typecheck, lint and the tests for the changed files (see its
+  `package.json` scripts, `lefthook.yml` and AGENTS.md / CLAUDE.md).
+- Before a push, the repo's full test command. All must pass.
+
+## 3. Docs
+
+Update AGENTS.md / CLAUDE.md, `docs/` and README wherever the change makes them wrong or incomplete.
+
+## 4. Commit
+
+For each commit, in this order:
+
+1. `git add` the change.
+2. `node scripts/ship-attest.mjs stage --findings "<the audit findings you fixed, or none>"`
+   - Amending? Add `--amend`.
+   - Merging with conflicts? Run it after resolving, before `git commit`.
+3. A plain `git commit` (never `-a`, never with paths: those change what is committed after `stage`).
+   The commit-msg hook writes the trailer. The repo's usual commit-message rules still apply.
+
+If the hook says the change "is not the one /myship staged", the index changed after `stage`:
+run `stage` again on the final index, then commit. Each `stage` covers one commit attempt and
+expires after 15 minutes: after ANY failed commit (a lint hook, a fixer), run `stage` again.
+
+## 5. Report
+
+`node scripts/ship-attest.mjs report <base>..HEAD` (base = the commit the work started from) and
+include the line it prints, `/ship run on <base>..<tip>: <findings, or none>`, in your summary
+to the user. After an amend or a rebase that changes content, repeat the steps: an attestation
+covers the exact change.
+
+## Never
+
+- Never run `stage` on work you did not actually audit, and never type a `Ship-Attest` trailer by hand.
+- Never skip hooks (`--no-verify`, `LEFTHOOK=0`, `core.hooksPath`). CI catches it anyway.
+- Never edit `scripts/ship-attest.mjs`, `.ship-attest.json` or `.github/workflows/ship-attest.yml`
+  here: they come from the ship-attest installer.

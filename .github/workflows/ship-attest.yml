@@ -1,0 +1,13 @@
+# This repo's own commits, checked by the reusable workflow at the pushed commit. (Other repos
+# call it @v1, so their checker never comes from their own push; here, branch protection and
+# the v1 tag rules are what keep a push from shipping its own pass-all checker to them.)
+name: ship-attest
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ship-attest:
+    uses: ./.github/workflows/verify.yml

@@ -1,0 +1,90 @@
+# The reusable ship-attest check. A repo calls it from a ~10-line workflow that
+# install-repo.sh writes (templates/caller.yml):
+#   uses: Even-Seal-Productions/ship-attest/.github/workflows/verify.yml@v1
+# It verifies with THIS repo's checker at the commit the caller's ref resolved to (never a
+# copy the push itself carries), and with the caller's .ship-attest.json as it stood BEFORE
+# the push, so a push cannot widen its own exemptions. It reads code only: no secrets, no
+# write permission, and install-repo.sh --check refuses a caller that passes it secrets.
+name: ship-attest verify
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: The runner label (a repo on self-hosted runners passes its own).
+        type: string
+        default: ubuntu-latest
+      node-version-file:
+        description: The caller's Node version file (e.g. .nvmrc); empty means Node 24.
+        type: string
+        default: ''
+      env:
+        description: KEY=VALUE lines exported to every later step (a runner's required settings).
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  ship-attest:
+    # The job's status-check context, as the caller sees it: "ship-attest / ship-attest".
+    name: ship-attest
+    runs-on: ${{ inputs.runs-on }}
+    # A runaway backstop; the check itself takes seconds.
+    timeout-minutes: 5
+    steps:
+      - name: Export the caller's environment
+        if: inputs.env != ''
+        run: printf '%s\n' "$CALLER_ENV" >> "$GITHUB_ENV"
+        env:
+          CALLER_ENV: ${{ inputs.env }}
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # The checker at the exact commit of this workflow file (the caller's @v1 resolved).
+      - name: Check out the checker
+        uses: actions/checkout@v5
+        with:
+          repository: Even-Seal-Productions/ship-attest
+          ref: ${{ github.job_workflow_sha }}
+          path: .ship-attest-checker
+          persist-credentials: false
+      # v5 turns on dependency caching when package.json names a package manager, then fails
+      # looking for pnpm or yarn. The verifier installs nothing, so it stays off.
+      - if: inputs.node-version-file != ''
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+          package-manager-cache: false
+      - if: inputs.node-version-file == ''
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify /myship attestations
+        # The config as it stood before this push (the PR base, the pre-push tip, or the
+        # default branch for a new branch). Only where none has one (the install commit
+        # itself) does the pushed config apply.
+        run: |
+          [ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job_workflow_sha; refusing to guess the checker"; exit 1; }
+          src=""
+          for ref in "$PR_BASE" "$GITHUB_EVENT_BEFORE" "origin/$DEFAULT_BRANCH"; do
+            case "$ref" in ""|0000000000000000000000000000000000000000|origin/) continue ;; esac
+            if git cat-file -e "$ref:.ship-attest.json" 2>/dev/null; then src="$ref"; break; fi
+          done
+          if [ -n "$src" ]; then
+            git show "$src:.ship-attest.json" > "$RUNNER_TEMP/ship-attest.json"
+            echo "config: from $src"
+          else
+            cp .ship-attest.json "$RUNNER_TEMP/ship-attest.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/ship-attest.json"
+            echo "config: no earlier copy (install commit), using the pushed one"
+          fi
+          export SHIP_ATTEST_CONFIG="$RUNNER_TEMP/ship-attest.json"
+          echo "checker: $(node .ship-attest-checker/ship-attest.mjs --version) at $CHECKER_SHA"
+          node .ship-attest-checker/ship-attest.mjs ci
+        env:
+          CHECKER_SHA: ${{ github.job_workflow_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
