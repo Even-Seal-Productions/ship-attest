@@ -687,7 +687,9 @@ test('a --header beginning with #! keeps the shebang first, and --check still re
 
 test('the stub runs the checker from SHIP_ATTEST_HOME, passes exit codes through, and refuses without it', () => {
   const dir = newRepo();
-  assert.equal(inst(dir, '--ci', 'no').code, 0);
+  // enforceFrom before the infra commit: left at the install's "now", a second boundary between the two
+  // exempted that commit and the empty-stdin pre-push below passed (flaky on CI, 2026-12-12)
+  assert.equal(inst(dir, '--ci', 'no', '--enforce-from', '2000-01-01T00:00:00Z').code, 0);
   const stub = join(dir, 'scripts/ship-attest.mjs');
   const v = sh(dir, 'node', [stub, '--version'], { env: { SHIP_ATTEST_HOME: ROOT } });
   assert.equal(v.out.trim(), `ship-attest ${readFileSync(SCRIPT, 'utf8').match(/VERSION = '([^']+)'/)[1]}`);
