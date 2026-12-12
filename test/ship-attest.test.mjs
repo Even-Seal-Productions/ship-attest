@@ -740,6 +740,11 @@ test('the stub refuses a checker older than the repo\'s "checker" floor, or one 
   assert.equal(run(old).code, 0);
 });
 
+test('the stub has no empty block, which ESLint\'s recommended no-empty rule refuses in the repos that hold it', () => {
+  const stub = readFileSync(join(ROOT, 'templates/stub.mjs'), 'utf8');
+  assert.doesNotMatch(stub, /(?:\)|\belse|\btry|\bcatch|\bfinally|\bdo)\s*\{\s*\}/);
+});
+
 test('install-repo.sh adds the checker floor in place, raises it on a re-run, never lowers it, and --check wants it', () => {
   const dir = bareRepo('ship-attest-floor-');
   const text = '{\n  "enforceFrom": "2026-12-01T00:00:00Z",\n  "exemptAuthors": [\n    "^Renovate "\n  ],\n  "major": 1\n}\n';

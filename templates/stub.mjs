@@ -32,7 +32,9 @@ const semver = (v) => (/^\d+\.\d+\.\d+$/.test(v ?? '') ? v.split('.').map(Number
 let floor;
 try {
   floor = JSON.parse(readFileSync(new URL('../.ship-attest.json', import.meta.url), 'utf8')).checker;
-} catch {}
+} catch {
+  // No readable config or no floor in it: the checker itself reports a broken config.
+}
 if (floor !== undefined) {
   const want = semver(floor);
   const have = semver(readFileSync(checker, 'utf8').match(/^export const VERSION = '([^']*)';$/m)?.[1]);
