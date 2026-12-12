@@ -36,7 +36,9 @@
 #   .lefthook/ship-attest.yml        pre-commit + commit-msg + pre-push commands
 #   lefthook.yml                     gains `extends: [.lefthook/ship-attest.yml]`; created
 #                                    (with the ggshield secret scan) when the repo has none
-#   .ship-attest.json                enforceFrom = now (or --enforce-from), "major": 1
+#   .ship-attest.json                enforceFrom = now (or --enforce-from), "major": 1,
+#                                    "checker": this checkout's version (the oldest checker
+#                                    the stub will run; a re-run raises it, never lowers it)
 #   .github/workflows/ship-attest.yml  the caller of this repo's verify.yml@v1, only when
 #                                    the repo already has workflows (--ci auto)
 #
@@ -55,6 +57,7 @@ CALL="${USES}v1"
 CALL_RE='^ *uses: Even-Seal-Productions/ship-attest/\.github/workflows/verify\.yml@(v1|[0-9a-f]{40}( # v1\.[0-9]+\.[0-9]+)?)[[:space:]]*$'
 WF_MANAGED='# ship-attest: repo-managed'
 MAJOR="$(SA_SRC="$SRC" node --input-type=module -e 'const { MAJOR } = await import(process.env.SA_SRC); console.log(MAJOR)')"
+VERSION="$(SA_SRC="$SRC" node --input-type=module -e 'const { VERSION } = await import(process.env.SA_SRC); console.log(VERSION)')"
 
 die() { echo "install-repo: $*" >&2; exit 2; }
 
@@ -89,30 +92,40 @@ DEST="$REPO/scripts/ship-attest.mjs"
 CFG="$REPO/.ship-attest.json"
 WF="$REPO/.github/workflows/ship-attest.yml"
 FRAG="$REPO/.lefthook/ship-attest.yml"
-# The config's state: "legacy" (pre-1.2.0 [bot] rule), "nomajor", "wrongmajor", or "ok"; with
-# "fix", the [bot] rule is narrowed to BOT_AUTHORS and a missing major is set (all else kept).
+# The config's state: "legacy" (pre-1.2.0 [bot] rule), "nomajor", "wrongmajor", "nochecker"
+# (no checker floor, or one below this release), or "ok"; with "fix", the [bot] rule is narrowed
+# to BOT_AUTHORS, a missing major is set and the checker floor is raised to VERSION (all else kept).
 config_state() {
   SA_SRC="$SRC" SA_CFG="$CFG" SA_MODE="$1" node --input-type=module -e '
     const { SA_SRC: src, SA_CFG: cfg, SA_MODE: mode } = process.env;
     const { readFileSync, writeFileSync } = await import("node:fs");
-    const { BOT_AUTHORS, MAJOR } = await import(src);
+    const { BOT_AUTHORS, MAJOR, VERSION } = await import(src);
     const text = readFileSync(cfg, "utf8");
     const raw = JSON.parse(text);
     const list = raw.exemptAuthors;
     const legacy = Array.isArray(list) && list.includes("\\[bot\\]");
+    const num = (v) => (/^\d+\.\d+\.\d+$/.test(v ?? "") ? v.split(".").map(Number) : null);
+    const below = (a, b) => { const i = a.findIndex((n, k) => n !== b[k]); return i !== -1 && a[i] < b[i]; };
+    const floor = num(raw.checker);
+    const lowFloor = !floor || below(floor, num(VERSION));
     if (mode !== "fix") {
-      console.log(legacy ? "legacy" : raw.major === undefined ? "nomajor" : raw.major !== MAJOR ? "wrongmajor" : "ok");
+      console.log(legacy ? "legacy" : raw.major === undefined ? "nomajor" : raw.major !== MAJOR ? "wrongmajor" : lowFloor ? "nochecker" : "ok");
       process.exit(0);
     }
     if (raw.major !== undefined && raw.major !== MAJOR) { console.log("wrongmajor"); process.exit(0); }
     const out = [];
     if (legacy) { raw.exemptAuthors = list.map((s) => (s === "\\[bot\\]" ? BOT_AUTHORS : s)); out.push("bot"); }
     if (raw.major === undefined) { raw.major = MAJOR; out.push("major"); }
-    // Adding only the major keeps the repo formatting (a formatter may lay arrays out
-    // differently from JSON.stringify): insert it before the closing brace.
+    if (lowFloor) { out.push(raw.checker === undefined ? "checker" : "raise"); raw.checker = VERSION; }
+    // Adding keys or raising the floor keeps the repo formatting (a formatter may lay arrays
+    // out differently from JSON.stringify): edit the text in place instead of rewriting it.
     const close = /\s*\}\s*$/;
-    if (out.join() === "major" && close.test(text) && Object.keys(raw).length > 0) {
-      writeFileSync(cfg, text.replace(close, `,\n  "major": ${MAJOR}\n}\n`));
+    if (!legacy && out.length && close.test(text) && Object.keys(raw).length > out.length) {
+      let t = text;
+      if (out.includes("raise")) t = t.replace(/("checker"\s*:\s*)"[^"]*"/, `$1"${VERSION}"`);
+      const add = [out.includes("major") && `"major": ${MAJOR}`, out.includes("checker") && `"checker": "${VERSION}"`].filter(Boolean);
+      if (add.length) t = t.replace(close, `,\n  ${add.join(",\n  ")}\n}\n`);
+      writeFileSync(cfg, t);
     } else if (out.length) writeFileSync(cfg, JSON.stringify(raw, null, 2) + "\n");
     console.log(out.join(",") || "ok");'
 }
@@ -130,6 +143,7 @@ if [[ $CHECK -eq 1 ]]; then
     legacy) fail "$CFG exempts any author containing [bot]; re-run install-repo.sh" ;;
     nomajor) fail "$CFG names no \"major\"; re-run install-repo.sh" ;;
     wrongmajor) fail "$CFG is for another ship-attest major than $MAJOR" ;;
+    nochecker) fail "$CFG names no \"checker\" floor, or one older than this release; re-run install-repo.sh" ;;
   esac
   if [[ -f "$WF" ]]; then
     grep -qE -- "$CALL_RE" "$WF" || fail "$WF does not call verify.yml@v1 (or a commit pin); re-run install-repo.sh"
@@ -206,15 +220,15 @@ if [[ -f "$CFG" ]]; then
   case "$(config_state fix)" in
     ok) echo "  OK    .ship-attest.json exists (enforceFrom kept)" ;;
     wrongmajor) die ".ship-attest.json is for another ship-attest major than $MAJOR; use that major's installer" ;;
-    *) echo "  FIXED .ship-attest.json: major $MAJOR set and any [bot] rule narrowed to GitHub's bot addresses (enforceFrom kept)" ;;
+    *) echo "  FIXED .ship-attest.json: major $MAJOR, checker floor $VERSION, any [bot] rule narrowed to GitHub's bot addresses (enforceFrom kept)" ;;
   esac
 else
   [[ -n "$ENFORCE" ]] || ENFORCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   SA_SRC="$SRC" SA_CFG="$CFG" SA_ENFORCE="$ENFORCE" node --input-type=module -e '
     const { SA_SRC: src, SA_CFG: cfg, SA_ENFORCE: enforceFrom } = process.env;
     const { writeFileSync } = await import("node:fs");
-    const { BOT_AUTHORS, MAJOR } = await import(src);
-    writeFileSync(cfg, JSON.stringify({ enforceFrom, exemptAuthors: [BOT_AUTHORS], major: MAJOR }, null, 2) + "\n");' \
+    const { BOT_AUTHORS, MAJOR, VERSION } = await import(src);
+    writeFileSync(cfg, JSON.stringify({ enforceFrom, exemptAuthors: [BOT_AUTHORS], major: MAJOR, checker: VERSION }, null, 2) + "\n");' \
     || die "could not write $CFG"
   echo "  WROTE .ship-attest.json (enforceFrom $ENFORCE)"
 fi

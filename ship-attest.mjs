@@ -64,7 +64,9 @@
  *   checkout ($SHIP_ATTEST_HOME, default ~/code/ship-attest), and its CI calls this
  *   repo's reusable workflow, which checks this file out at the workflow's own commit.
  *   A repo's .ship-attest.json names the "major" it was installed for; any other major
- *   refuses every command, so a checkout a major ahead or behind cannot judge it.
+ *   refuses every command, so a checkout a major ahead or behind cannot judge it. Its
+ *   "checker" is the oldest release the repo accepts (the installing one): the stub refuses
+ *   an older checkout, so a stale or rolled-back clone never judges it (CI pins by commit).
  *   Within one major, a newer verifier accepts every trailer an older stager wrote
  *   (the trailer format is the major's contract; test/compat proves it per release).
  *
@@ -79,7 +81,7 @@ import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSyn
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.3.4';
+export const VERSION = '1.3.5';
 /** The trailer contract this checker speaks. A repo's .ship-attest.json "major" must equal it. */
 export const MAJOR = 1;
 /** GitHub's own bot identity, e.g. `dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`.

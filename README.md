@@ -50,7 +50,7 @@ cd <repo> && lefthook install
 The same command converts a repo that vendored the checker (1.2.x and earlier).
 
 - The vendored copy is replaced by the stub.
-- `.ship-attest.json` keeps `enforceFrom` and gains `"major": 1`.
+- `.ship-attest.json` keeps `enforceFrom` and gains `"major": 1` and the `"checker"` floor.
 - The CI workflow becomes the caller, and the old workflow's branches and runner carry over.
 - The installer prints every line of the old workflow that the caller drops.
 - A caller marked `# ship-attest: repo-managed` is never rewritten.
@@ -62,6 +62,7 @@ The same command converts a repo that vendored the checker (1.2.x and earlier).
 ## Versions
 
 - **The major is the contract.** The trailer format belongs to the major (`v1`). A repo's `.ship-attest.json` names its major, and a checker of any other major refuses every command.
+- **Each repo names its oldest checker.** `.ship-attest.json` `"checker"` is the release the repo was installed with. The stub refuses a local checkout older than that, or one whose version it cannot read, and says to `git pull`; a re-run of the installer raises it, never lowers it. CI needs no floor: it pins the checker by commit.
 - **Newer verifiers accept older stagers.** Within a major, any newer verifier accepts every trailer an older stager wrote. `test/fixtures/stagers/` holds every released 1.x, and the compatibility test commits with each one and verifies with the current checker.
 - **Callers use `@v1`.** `v1` is a moving tag on the latest 1.x release. Each release also gets an immutable `v1.x.y` tag.
 - **Releasing:**

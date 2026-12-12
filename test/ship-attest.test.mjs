@@ -9,7 +9,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, chmodSync, rmSync, existsSync, realpathSync, cpSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, chmodSync, rmSync, existsSync, realpathSync, cpSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,7 @@ const ROOT = join(HERE, '..');
 const SCRIPT = join(ROOT, 'ship-attest.mjs');
 const INSTALL = join(ROOT, 'install-repo.sh');
 const STAGERS = join(HERE, 'fixtures', 'stagers');
+const VERSION = readFileSync(SCRIPT, 'utf8').match(/^export const VERSION = '([^']+)';$/m)[1];
 
 // Git exports these to every hook it runs (pre-commit included). Left in place they point
 // each `git init` and `git commit` below at the REAL repository the hook fired in, instead of
@@ -624,7 +625,7 @@ test('install-repo.sh is idempotent, preserves an existing extends list, and --c
   assert.match(first[4], /branches: \['\*\*'\]/, 'every branch by default, so a required check can gate direct pushes');
   assert.match(first[4], /\n {6}runs-on: ubuntu-latest\n?$/);
   assert.doesNotMatch(first[4], /__[A-Z]+__/, 'no placeholder left in the workflow');
-  assert.deepEqual(JSON.parse(first[3]), { enforceFrom: '2026-12-02T00:00:00Z', exemptAuthors: [JSON.parse(first[3]).exemptAuthors[0]], major: 1 });
+  assert.deepEqual(JSON.parse(first[3]), { enforceFrom: '2026-12-02T00:00:00Z', exemptAuthors: [JSON.parse(first[3]).exemptAuthors[0]], major: 1, checker: VERSION });
   assert.equal(run().code, 0);
   assert.deepEqual(snapshot(), first, 'second run changes nothing');
   const ok = inst(dir, '--check');
@@ -668,7 +669,7 @@ test('install-repo.sh converts a vendored install: stub in, branches and runner 
   assert.match(wf, /branches: \[dev\]/);
   assert.match(wf, /\n {6}runs-on: self-hosted\n?$/);
   assert.doesNotMatch(wf, /scripts\/ship-attest\.mjs/);
-  assert.deepEqual(JSON.parse(read(dir, '.ship-attest.json')), { enforceFrom: '2026-12-01T00:00:00Z', exemptAuthors: ['^Renovate '], major: 1 });
+  assert.deepEqual(JSON.parse(read(dir, '.ship-attest.json')), { enforceFrom: '2026-12-01T00:00:00Z', exemptAuthors: ['^Renovate '], major: 1, checker: VERSION });
   assert.equal(inst(dir, '--check').code, 0);
   assert.doesNotMatch(inst(dir).out, /WARN {2}\.github/, 'a re-run over its own output warns about nothing');
 });
@@ -706,6 +707,56 @@ test('the stub runs the checker from SHIP_ATTEST_HOME, passes exit codes through
   const del = `refs/heads/x ${'0'.repeat(40)} refs/heads/x ${head(dir)}\n`;
   assert.equal(sh(dir, 'node', [stub, 'pre-push', 'origin'], { env: { SHIP_ATTEST_HOME: ROOT }, input: del }).code, 0);
   assert.equal(sh(dir, 'node', [stub, 'pre-push', 'origin'], { env: { SHIP_ATTEST_HOME: ROOT }, input: '' }).code, 1);
+});
+
+test('the stub refuses a checker older than the repo\'s "checker" floor, or one whose version it cannot read', () => {
+  const dir = newRepo();
+  assert.equal(inst(dir, '--ci', 'no', '--enforce-from', '2000-01-01T00:00:00Z').code, 0);
+  const stub = join(dir, 'scripts/ship-attest.mjs');
+  const cfg = () => JSON.parse(read(dir, '.ship-attest.json'));
+  assert.equal(cfg().checker, VERSION, 'the installer records the release it installed with');
+  const run = (home) => sh(dir, 'node', [stub, '--version'], { env: { SHIP_ATTEST_HOME: home } });
+  assert.equal(run(ROOT).code, 0, 'the installing release passes its own floor');
+  // an older checkout (a stale clone, or one rolled back by hand)
+  const old = tmp('ship-attest-old-');
+  copyFileSync(join(STAGERS, '1.3.4.mjs'), join(old, 'ship-attest.mjs'));
+  const stale = run(old);
+  assert.equal(stale.code, 1);
+  assert.match(stale.err, new RegExp(`wants checker ${VERSION.replaceAll('.', '\\.')} or newer; .* is 1\\.3\\.4[\\s\\S]*git -C .* pull --ff-only`));
+  // a checker whose VERSION line is not there is not trusted either
+  writeFileSync(join(old, 'ship-attest.mjs'), 'console.log("anything")\n');
+  assert.match(run(old).err, /is unreadable/);
+  // numeric, not string, comparison: 1.10.0 is newer than 1.9.9
+  writeFileSync(join(old, 'ship-attest.mjs'), "export const VERSION = '1.10.0';\nconsole.log('ran')\n");
+  write(dir, '.ship-attest.json', JSON.stringify({ ...cfg(), checker: '1.9.9' }));
+  assert.equal(run(old).out.trim(), 'ran');
+  write(dir, '.ship-attest.json', JSON.stringify({ ...cfg(), checker: '1.10.1' }));
+  assert.equal(run(old).code, 1);
+  write(dir, '.ship-attest.json', JSON.stringify({ ...cfg(), checker: 'latest' }));
+  assert.equal(run(ROOT).code, 1, 'a floor that is not x.y.z refuses rather than being ignored');
+  // no floor at all (an install from before 1.3.5) runs whatever is there, as before
+  const { checker: _, ...noFloor } = cfg();
+  write(dir, '.ship-attest.json', JSON.stringify(noFloor));
+  assert.equal(run(old).code, 0);
+});
+
+test('install-repo.sh adds the checker floor in place, raises it on a re-run, never lowers it, and --check wants it', () => {
+  const dir = bareRepo('ship-attest-floor-');
+  const text = '{\n  "enforceFrom": "2026-12-01T00:00:00Z",\n  "exemptAuthors": [\n    "^Renovate "\n  ],\n  "major": 1\n}\n';
+  write(dir, '.ship-attest.json', text);
+  assert.equal(inst(dir, '--ci', 'no').code, 0);
+  const check0 = () => inst(dir, '--check');
+  assert.equal(read(dir, '.ship-attest.json'), text.replace('"major": 1\n}', `"major": 1,\n  "checker": "${VERSION}"\n}`), 'the repo layout is kept');
+  assert.equal(check0().code, 0);
+  write(dir, '.ship-attest.json', text.replace('"major": 1\n}', '"major": 1,\n  "checker": "1.0.0"\n}'));
+  const low = check0();
+  assert.equal(low.code, 1);
+  assert.match(low.out, /no "checker" floor, or one older than this release/);
+  assert.equal(inst(dir, '--ci', 'no').code, 0);
+  assert.equal(JSON.parse(read(dir, '.ship-attest.json')).checker, VERSION, 'raised');
+  write(dir, '.ship-attest.json', text.replace('"major": 1\n}', '"major": 1,\n  "checker": "1.99.0"\n}'));
+  assert.match(inst(dir, '--ci', 'no').out, /OK {4}\.ship-attest\.json exists/);
+  assert.equal(JSON.parse(read(dir, '.ship-attest.json')).checker, '1.99.0', 'never lowered');
 });
 
 test('a repo installed for another major is refused by every command but --version', () => {
@@ -778,11 +829,11 @@ function kitCopy() {
   return kit;
 }
 
-test("adding the major to .ship-attest.json keeps the repo's own formatting", () => {
+test("adding the major and the checker floor to .ship-attest.json keeps the repo's own formatting", () => {
   const cfg = '{\n  "enforceFrom": "2026-12-01T00:00:00Z",\n  "exemptAuthors": ["^Renovate "]\n}\n';
   const dir = bareRepo('ship-attest-fmt-', { '.github/workflows/ci.yml': 'name: ci\n', '.ship-attest.json': cfg });
   assert.equal(inst(dir).code, 0);
-  assert.equal(read(dir, '.ship-attest.json'), cfg.replace('"]\n}', '"],\n  "major": 1\n}'));
+  assert.equal(read(dir, '.ship-attest.json'), cfg.replace('"]\n}', `"],\n  "major": 1,\n  "checker": "${VERSION}"\n}`));
   assert.equal(inst(dir, '--check').code, 0);
 });
 
@@ -822,7 +873,7 @@ test("install-repo.sh narrows a pre-1.2.0 [bot] exemption and keeps the repo's o
   assert.equal(check.code, 1);
   assert.match(check.out, /exempts any author containing \[bot\]/);
   assert.match(inst(dir).out, /FIXED \.ship-attest\.json/);
-  assert.deepEqual(JSON.parse(read(dir, '.ship-attest.json')), { enforceFrom: '2020-01-01T00:00:00Z', exemptAuthors: [fresh.exemptAuthors[0], '^Renovate '], major: 1 });
+  assert.deepEqual(JSON.parse(read(dir, '.ship-attest.json')), { enforceFrom: '2020-01-01T00:00:00Z', exemptAuthors: [fresh.exemptAuthors[0], '^Renovate '], major: 1, checker: VERSION });
   assert.equal(inst(dir, '--check').code, 0);
   assert.match(inst(dir).out, /OK {4}\.ship-attest\.json exists/, 'a re-run changes nothing');
   write(dir, '.ship-attest.json', JSON.stringify({ major: 2 }));

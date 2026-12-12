@@ -9,10 +9,13 @@
  * the ship-attest checkout at $SHIP_ATTEST_HOME (default ~/code/ship-attest), and every
  * argument, stdin and the exit code pass straight through. Without that checkout no
  * commit or push can be checked, so it refuses and says how to get it.
+ * The repo's .ship-attest.json "checker" is the oldest checker release it accepts (the one
+ * it was installed with): an older checkout, or one whose version cannot be read, is refused
+ * too, so a stale or rolled-back clone never judges this repo's commits.
  * Run as `node scripts/ship-attest.mjs <command>`; `--version` names the checker in use.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +27,23 @@ if (!existsSync(checker)) {
       + `  git clone https://github.com/Even-Seal-Productions/ship-attest ${home}`,
   );
   process.exit(1);
+}
+const semver = (v) => (/^\d+\.\d+\.\d+$/.test(v ?? '') ? v.split('.').map(Number) : null);
+let floor;
+try {
+  floor = JSON.parse(readFileSync(new URL('../.ship-attest.json', import.meta.url), 'utf8')).checker;
+} catch {}
+if (floor !== undefined) {
+  const want = semver(floor);
+  const have = semver(readFileSync(checker, 'utf8').match(/^export const VERSION = '([^']*)';$/m)?.[1]);
+  const older = want && have && have.findIndex((n, i) => n !== want[i]);
+  if (!want || !have || (older !== -1 && have[older] < want[older])) {
+    console.error(
+      `ship-attest: refused — this repo wants checker ${floor} or newer; ${checker} is ${have ? have.join('.') : 'unreadable'}.\n`
+        + `  git -C ${home} pull --ff-only`,
+    );
+    process.exit(1);
+  }
 }
 const r = spawnSync(process.execPath, [checker, ...process.argv.slice(2)], { stdio: 'inherit' });
 process.exit(r.status ?? 1);
