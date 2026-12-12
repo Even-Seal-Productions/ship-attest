@@ -79,6 +79,10 @@ The same command converts a repo that vendored the checker (1.2.x and earlier).
 - Branch protection on `main`: required `test` and `ship-attest / ship-attest` checks, and no force-push.
 - Actions: callers in other repositories may use this repo's workflows. It is public for exactly this reason: a private reusable workflow is reachable only from its own organisation.
 
+## Licence
+
+MIT: see [LICENSE](LICENSE). The test fixtures under `test/fixtures/stagers/` are byte-for-byte copies of earlier releases and keep the header those releases shipped with.
+
 ## Tests
 
 ```

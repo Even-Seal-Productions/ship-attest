@@ -1,6 +1,6 @@
 /**
  * Copyright (c) 2026 Alan Seales, Even Seal Productions
- * All rights reserved.
+ * MIT License: see LICENSE.
  */
 /*
  * ship-attest — every commit carries proof that /myship ran on exactly that change.
@@ -79,7 +79,7 @@ import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSyn
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.3.3';
+export const VERSION = '1.3.4';
 /** The trailer contract this checker speaks. A repo's .ship-attest.json "major" must equal it. */
 export const MAJOR = 1;
 /** GitHub's own bot identity, e.g. `dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`.

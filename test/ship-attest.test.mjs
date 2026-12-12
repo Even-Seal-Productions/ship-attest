@@ -1,6 +1,6 @@
 /**
  * Copyright (c) 2026 Alan Seales, Even Seal Productions
- * All rights reserved.
+ * MIT License: see LICENSE.
  */
 // Tests for ship-attest.mjs, the repo stub, install-repo.sh and the reusable workflow's verify step. Run: node --test test/
 // Each test builds throwaway repos under the OS temp dir and drives REAL git commits
