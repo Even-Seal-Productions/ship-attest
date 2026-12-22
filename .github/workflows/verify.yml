@@ -28,8 +28,8 @@ jobs:
     # The job's status-check context, as the caller sees it: "ship-attest / ship-attest".
     name: ship-attest
     runs-on: ${{ inputs.runs-on }}
-    # A runaway backstop; the check itself takes seconds.
-    timeout-minutes: 5
+    # A runaway backstop. The check takes seconds, but a large history on a slow network takes minutes to fetch.
+    timeout-minutes: 10
     steps:
       # job.workflow_sha is this file's own commit (the github context is the caller's). Without it,
       # checkout would silently take the default branch, so stop before any checkout.
