@@ -28,7 +28,7 @@ jobs:
     # The job's status-check context, as the caller sees it: "ship-attest / ship-attest".
     name: ship-attest
     runs-on: ${{ inputs.runs-on }}
-    # A runaway backstop. The check takes seconds, but a large history on a slow network takes minutes to fetch.
+    # A runaway backstop. The check downloads the history and the changed files, not the whole repo.
     timeout-minutes: 10
     steps:
       # job.workflow_sha is this file's own commit (the github context is the caller's). Without it,
@@ -45,6 +45,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Every commit and tree, but no file contents: a repo can hold hundreds of megabytes the check
+          # never reads. Only the Node version file is written out; the prepare step fetches the rest.
+          filter: blob:none
+          sparse-checkout: |
+            /.ship-attest.json
+            ${{ inputs.node-version-file && format('/{0}', inputs.node-version-file) }}
+          sparse-checkout-cone-mode: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       # The checker at the exact commit of this workflow file (the caller's @v1 resolved).
@@ -67,30 +74,32 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Verify /myship attestations
-        # The config as it stood before this push (the PR base, the pre-push tip, or the
-        # default branch for a new branch). Only where none has one (the install commit
-        # itself) does the pushed config apply.
+      # The config as it stood before this push (the PR base, the pre-push tip, or the default branch
+      # for a new branch), and the contents of the changed files. The only step here that holds the
+      # job's read-only token; git gets it through the environment, so it is never on disk.
+      - name: Fetch what the check reads
         run: |
           [ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job.workflow_sha; refusing to guess the checker"; exit 1; }
-          src=""
-          for ref in "$PR_BASE" "$GITHUB_EVENT_BEFORE" "origin/$DEFAULT_BRANCH"; do
-            case "$ref" in ""|0000000000000000000000000000000000000000|origin/) continue ;; esac
-            if git cat-file -e "$ref:.ship-attest.json" 2>/dev/null; then src="$ref"; break; fi
-          done
-          if [ -n "$src" ]; then
-            git show "$src:.ship-attest.json" > "$RUNNER_TEMP/ship-attest.json"
-            echo "config: from $src"
-          else
-            cp .ship-attest.json "$RUNNER_TEMP/ship-attest.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/ship-attest.json"
-            echo "config: no earlier copy (install commit), using the pushed one"
-          fi
-          export SHIP_ATTEST_CONFIG="$RUNNER_TEMP/ship-attest.json"
-          echo "checker: $(node .ship-attest-checker/ship-attest.mjs --version) at $CHECKER_SHA"
-          node .ship-attest-checker/ship-attest.mjs ci
+          node .ship-attest-checker/ship-attest.mjs ci-prepare "$RUNNER_TEMP/ship-attest.json"
         env:
           CHECKER_SHA: ${{ job.workflow_sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SHIP_ATTEST_TOKEN: ${{ github.token }}
+      - name: Verify /myship attestations
+        run: |
+          [ -n "$CHECKER_SHA" ] || { echo "ship-attest: no job.workflow_sha; refusing to guess the checker"; exit 1; }
+          export SHIP_ATTEST_CONFIG="$RUNNER_TEMP/ship-attest.json"
+          # The checker reads a missing config as the defaults, so a missing one stops here.
+          [ -s "$SHIP_ATTEST_CONFIG" ] || { echo "ship-attest: the prepare step left no config"; exit 1; }
+          echo "checker: $(node .ship-attest-checker/ship-attest.mjs --version) at $CHECKER_SHA"
+          node .ship-attest-checker/ship-attest.mjs ci
+        env:
+          CHECKER_SHA: ${{ job.workflow_sha }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          # Anything the prepare step missed is an error here, not a quiet download.
+          GIT_NO_LAZY_FETCH: '1'

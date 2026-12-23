@@ -59,6 +59,15 @@ The same command converts a repo that vendored the checker (1.2.x and earlier).
 
 **The required status check is renamed.** A reusable workflow reports `ship-attest / ship-attest`, not `ship-attest`. Branch protection that requires the old name must be changed to the new one in the same change, or merges block.
 
+## What CI downloads
+
+A repo can hold hundreds of megabytes that the check never reads, and fetching them all used to run it out of time.
+
+- **Checkout** fetches every commit and tree, but no file contents.
+- **The prepare step** (`ship-attest.mjs ci-prepare`) fetches the config from before the push and the contents of the files the new commits changed. It's the only one of our steps given the job's token, which can only read. Git gets it through the environment, so it's never on disk.
+- **The verify step** has no token and may not fetch.
+- **A failed fetch fails the check.** Whether a commit has a config is read from its tree, which is always there, so a network error can't pass for "no config".
+
 ## Versions
 
 - **The major is the contract.** The trailer format belongs to the major (`v1`). A repo's `.ship-attest.json` names its major, and a checker of any other major refuses every command.

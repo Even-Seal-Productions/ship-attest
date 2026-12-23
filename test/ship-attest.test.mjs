@@ -8,7 +8,7 @@
 // gate, the content match, the merge rule, the push gate) turns a test red.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, chmodSync, rmSync, existsSync, realpathSync, cpSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -534,12 +534,12 @@ test('SHIP_ATTEST_CONFIG judges by the config it names, not the pushed one', () 
   assert.equal(r.code, 1, 'judged by the base (absent -> defaults), it is refused');
 });
 
-/** The reusable workflow's verify step: the `run: |` block of the step named below. */
-function workflowStep() {
+/** One step of the reusable workflow: the `run: |` block of the step with this name. */
+function workflowStep(title) {
   const lines = readFileSync(join(ROOT, '.github/workflows/verify.yml'), 'utf8').split('\n');
-  const name = lines.findIndex((l) => /- name: Verify \/myship attestations\s*$/.test(l));
+  const name = lines.findIndex((l) => l.trim() === `- name: ${title}`);
   const start = lines.findIndex((l, i) => i > name && /^\s+run: \|\s*$/.test(l));
-  assert.ok(name > 0 && start > name, 'verify.yml has the verify step');
+  assert.ok(name > 0 && start > name, `verify.yml has the step "${title}"`);
   const indent = lines[start + 1].match(/^\s*/)[0];
   const body = [];
   for (const l of lines.slice(start + 1)) {
@@ -547,6 +547,18 @@ function workflowStep() {
     body.push(l.slice(indent.length));
   }
   return body.join('\n');
+}
+const PREPARE = 'Fetch what the check reads';
+const VERIFY = 'Verify /myship attestations';
+/** Run the prepare step, then the verify step, as GitHub does: each in its own `bash -e`, stopping at a failure. */
+function runSteps(dir, env, { token, checker = SCRIPT } = {}) {
+  write(dir, '.ship-attest-checker/ship-attest.mjs', readFileSync(checker, 'utf8'));
+  const common = { RUNNER_TEMP: tmp('ship-attest-rt-'), DEFAULT_BRANCH: 'main', CHECKER_SHA: 'f'.repeat(40), ...env };
+  const step = (title, extra) => sh(dir, 'bash', ['-e', '-c', workflowStep(title)], { env: { ...common, ...extra } });
+  const prepared = step(PREPARE, { SHIP_ATTEST_TOKEN: token });
+  if (prepared.code !== 0) return { ...prepared, stoppedAt: PREPARE };
+  const r = step(VERIFY, { GIT_NO_LAZY_FETCH: '1' });
+  return { code: r.code, out: prepared.out + r.out, err: prepared.err + r.err };
 }
 
 test('the CI step judges by the config from BEFORE the push with the checker it was given, never a pushed copy', () => {
@@ -559,12 +571,7 @@ test('the CI step judges by the config from BEFORE the push with the checker it 
   write(dir, 'evil.txt', 'x\n');
   git(dir, 'add', '-A');
   git(dir, 'commit', '-q', '-m', 'swap the verifier and widen the config');
-  write(dir, '.ship-attest-checker/ship-attest.mjs', readFileSync(SCRIPT, 'utf8'));
-  const step = join(dir, '.git', 'step.sh');
-  writeFileSync(step, workflowStep());
-  const rt = tmp('ship-attest-rt-');
-  const common = { RUNNER_TEMP: rt, GITHUB_SHA: head(dir), DEFAULT_BRANCH: 'main', CHECKER_SHA: 'f'.repeat(40) };
-  const run = (env) => sh(dir, 'bash', [step], { env: { ...common, ...env } });
+  const run = (env) => runSteps(dir, { GITHUB_SHA: head(dir), ...env });
   const zero = '0'.repeat(40);
   assert.equal(run({ GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_BEFORE: base }).code, 1, 'push onto an attested base');
   assert.equal(run({ GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_BEFORE: zero, GITHUB_REF_NAME: 'feature' }).code, 1, 'new branch: default branch config');
@@ -572,6 +579,209 @@ test('the CI step judges by the config from BEFORE the push with the checker it 
   const none = run({ GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_BEFORE: base, CHECKER_SHA: '' });
   assert.equal(none.code, 1, 'no checker commit: refused, not guessed');
   assert.match(none.out, /no job\.workflow_sha/);
+  const bare = sh(dir, 'bash', ['-e', '-c', workflowStep(VERIFY)], { env: { RUNNER_TEMP: tmp('ship-attest-rt-'), CHECKER_SHA: 'f'.repeat(40) } });
+  assert.equal(bare.code, 1, 'a config that was never written is refused, not read as the defaults');
+  assert.match(bare.out, /left no config/);
+});
+
+// ---- the clone CI has: history and trees, no file contents, from a private repo
+const TOKEN = 'job-token-for-tests';
+const servers = [];
+after(() => { for (const s of servers) s.kill(); });
+
+/** Serve `dir` as a private repo would be, and return ways to clone it. */
+async function privateHost(dir) {
+  const root = tmp('ship-attest-host-');
+  const log = join(root, 'requests.log');
+  writeFileSync(log, '');
+  git(root, 'clone', '-q', '--bare', dir, 'r.git');
+  git(join(root, 'r.git'), 'config', 'uploadpack.allowFilter', 'true');
+  git(join(root, 'r.git'), 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const server = spawn('node', [join(HERE, 'fixtures', 'git-server.mjs'), root, TOKEN, log], { stdio: ['ignore', 'pipe', 'inherit'] });
+  servers.push(server);
+  const port = await new Promise((done, fail) => {
+    server.stdout.once('data', (d) => done(String(d).trim()));
+    server.once('exit', () => fail(new Error('the git server stopped')));
+  });
+  const url = `http://127.0.0.1:${port}`;
+  const header = `http.${url}/.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`;
+  // What actions/checkout leaves behind: origin set, no credentials, and only the root files asked for.
+  const clone = (light, sha = head(dir)) => {
+    const to = join(tmp('ship-attest-clone-'), 'r');
+    git(dirname(to), '-c', header, 'clone', '-q', '--no-checkout', ...(light ? ['--filter=blob:none'] : []), `${url}/r.git`, to);
+    git(to, 'remote', 'set-head', 'origin', '--delete'); // checkout never makes origin/HEAD
+    git(to, 'sparse-checkout', 'set', '--no-cone', '/.ship-attest.json');
+    git(to, '-c', header, 'checkout', '-q', '--detach', sha);
+    return to;
+  };
+  return { url, clone, server, requests: () => readFileSync(log, 'utf8').split('\n').filter(Boolean), reset: () => writeFileSync(log, '') };
+}
+/** Every file under .git, to look for the token in. */
+const gitFiles = (dir) => readdirSync(join(dir, '.git'), { recursive: true, withFileTypes: true })
+  .filter((f) => f.isFile()).map((f) => join(f.parentPath ?? f.path, f.name));
+const absent = (dir) => git(dir, 'rev-list', '--objects', '--all', '--missing=print').split('\n').filter((l) => l.startsWith('?')).length;
+
+test('a clone without file contents gets the same verdicts as a full one: a large binary, a rename, a submodule, merges', async () => {
+  const dir = newRepo({ config: { enforceFrom: '2020-01-01T00:00:00Z' } });
+  const lines = (n, from = 0) => Array.from({ length: n }, (_, i) => `line ${i + from}\n`).join('');
+  const base = head(dir);
+  // Checked, but never read: from before enforceFrom.
+  write(dir, 'old.bin', Buffer.alloc(300_000, 7));
+  write(dir, 'shared.txt', lines(60));
+  git(dir, 'add', '-A');
+  assert.equal(sh(dir, 'git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'old'], { env: { GIT_AUTHOR_DATE: '2019-01-01T00:00:00Z' } }).code, 0);
+  const oldBin = git(dir, 'rev-parse', 'HEAD:old.bin');
+  const noise = (seed) => { const b = Buffer.alloc(1_000_000); let x = seed; for (let i = 0; i < b.length; i++) { x = (Math.imul(x, 1103515245) + 12345) >>> 0; b[i] = x >>> 16; } return b; };
+  assert.equal(shipCommit(dir, 'big.bin', noise(1), 'large binary').code, 0);
+  assert.equal(shipCommit(dir, 'big.bin', noise(2), 'large binary changed').code, 0);
+  git(dir, 'checkout', '-q', '-b', 'side');
+  assert.equal(shipCommit(dir, 'shared.txt', lines(60).replace('line 50\n', 'side\n'), 'side edit').code, 0);
+  git(dir, 'checkout', '-q', 'main');
+  // A rename on one side and an edit on the other: git's own merge has to read both files to match them up.
+  git(dir, 'mv', 'shared.txt', 'moved.txt');
+  assert.equal(shipCommit(dir, 'moved.txt', lines(60).replace('line 5\n', 'main\n'), 'rename and edit').code, 0);
+  assert.equal(sh(dir, 'git', ['merge', '-q', '--no-ff', '-m', 'clean merge', 'side']).code, 0);
+  assert.match(git(dir, 'show', 'HEAD:moved.txt'), /main[\s\S]*side/, 'the merge took both edits');
+  git(dir, 'update-index', '--add', '--cacheinfo', `160000,${'a'.repeat(40)},sub`);
+  assert.equal(attest(dir, 'stage', '--findings', 'none').code, 0);
+  assert.equal(sh(dir, 'git', ['commit', '-q', '-m', 'submodule']).code, 0);
+  const good = head(dir);
+  // One of each kind of refusal.
+  git(dir, 'checkout', '-q', '-b', 'evil', 'HEAD~2');
+  assert.equal(sh(dir, 'git', ['merge', '-q', '-s', 'ours', '-m', 'ours merge', 'side']).code, 0);
+  write(dir, 'big.bin', noise(3));
+  git(dir, 'add', 'big.bin');
+  git(dir, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', `forged\n\nShip-Attest: v1 patch=${'b'.repeat(40)} findings=none`);
+  const bad = head(dir);
+
+  const host = await privateHost(dir);
+  for (const [sha, code] of [[good, 0], [bad, 1]]) {
+    const env = { GITHUB_EVENT_NAME: 'push', GITHUB_SHA: sha, GITHUB_EVENT_BEFORE: base, GITHUB_REF_NAME: 'main', GITHUB_SERVER_URL: host.url };
+    const [full, light] = [false, true].map((l) => runSteps(host.clone(l, sha), env, { token: TOKEN }));
+    assert.equal(full.code, code, full.err);
+    assert.equal(light.code, code, light.err);
+    assert.equal(light.err, full.err, 'the same refusals, with the same ids');
+    assert.match(full.out, /fetched 0 file\(s\)/, 'a full clone has nothing to fetch');
+    assert.match(light.out, /fetched [1-9]\d* file\(s\)/);
+    assert.equal(light.out.match(/\d+ commit\(s\) ok/)?.[0], full.out.match(/\d+ commit\(s\) ok/)?.[0]);
+  }
+  const clone = host.clone(true, good);
+  assert.equal(runSteps(clone, { GITHUB_EVENT_NAME: 'push', GITHUB_SHA: good, GITHUB_EVENT_BEFORE: base, GITHUB_REF_NAME: 'main', GITHUB_SERVER_URL: host.url }, { token: TOKEN }).code, 0);
+  assert.notEqual(sh(clone, 'git', ['cat-file', '-e', oldBin], { env: { GIT_NO_LAZY_FETCH: '1' } }).code, 0, 'a file the check never reads was not downloaded');
+});
+
+test('in a private repo, no token or a refused fetch fails the check by name; it never passes or falls back to the pushed config', async () => {
+  // The base has a config, and the push widens it to exempt everyone.
+  const dir = newRepo({ hooks: false, config: { major: 1 } });
+  const base = head(dir);
+  write(dir, '.ship-attest.json', JSON.stringify({ major: 1, exemptAuthors: ['.*'] }));
+  write(dir, 'a.txt', 'a\n');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'exempt myself');
+  const host = await privateHost(dir);
+  const env = { GITHUB_EVENT_NAME: 'push', GITHUB_SHA: head(dir), GITHUB_EVENT_BEFORE: base, GITHUB_REF_NAME: 'main', GITHUB_SERVER_URL: host.url };
+  const clone = host.clone(true);
+  assert.ok(absent(clone) > 0, 'the clone is missing contents');
+  for (const token of [undefined, 'wrong']) {
+    host.reset();
+    const r = runSteps(clone, env, { token });
+    assert.equal(r.code, 2, r.out);
+    assert.equal(r.stoppedAt, PREPARE);
+    assert.match(r.err, /ship-attest: error — could not fetch 1 file\(s\) the check reads: [\s\S]*(Authentication failed|could not read Username)/);
+    assert.doesNotMatch(r.out, /config:/, 'no config was chosen');
+    assert.ok(host.requests().length && host.requests().every((l) => l.startsWith('401')), 'the host was asked and refused');
+  }
+  // With the token it is judged by the base's config, and refused for the right reason.
+  const judged = runSteps(clone, env, { token: TOKEN });
+  assert.equal(judged.code, 1);
+  assert.match(judged.out, new RegExp(`config: from ${base}`));
+  assert.match(judged.err, /no Ship-Attest trailer/);
+  // The network going away is the same kind of failure.
+  const cut = host.clone(true);
+  host.server.kill();
+  await new Promise((done) => { host.server.once('exit', done); if (host.server.exitCode !== null || host.server.signalCode) done(); });
+  const gone = runSteps(cut, env, { token: TOKEN });
+  assert.equal(gone.code, 2);
+  assert.match(gone.err, /could not fetch 1 file\(s\) the check reads/);
+});
+
+test('changed files and merges that cannot be fetched are errors too, in either step', async () => {
+  const dir = newRepo();
+  const base = head(dir);
+  assert.equal(shipCommit(dir, 'a.txt', 'one\ntwo\nthree\nfour\nfive\n').code, 0);
+  const start = head(dir);
+  git(dir, 'checkout', '-q', '-b', 'side');
+  assert.equal(shipCommit(dir, 'a.txt', 'ONE\ntwo\nthree\nfour\nfive\n').code, 0);
+  git(dir, 'checkout', '-q', 'main');
+  assert.equal(shipCommit(dir, 'a.txt', 'one\ntwo\nthree\nfour\nFIVE\n').code, 0);
+  assert.equal(sh(dir, 'git', ['merge', '-q', '--no-ff', '-m', 'merge', 'side']).code, 0);
+  const merge = head(dir);
+  const host = await privateHost(dir);
+  const env = { GITHUB_EVENT_NAME: 'push', GITHUB_REF_NAME: 'main', GITHUB_SERVER_URL: host.url };
+  const change = { ...env, GITHUB_SHA: start, GITHUB_EVENT_BEFORE: base };
+  // Only the merge is new, so its parents' files are what is missing.
+  const merged = { ...env, GITHUB_EVENT_NAME: 'pull_request', PR_BASE: `${merge}^1`, PR_HEAD: merge, GITHUB_SHA: merge };
+  for (const [name, e] of [['change', change], ['merge', merged]]) {
+    const clone = host.clone(true, e.GITHUB_SHA);
+    const r = runSteps(clone, e, {});
+    assert.equal(r.code, 2, `${name}: ${r.out}`);
+    assert.equal(r.stoppedAt, PREPARE);
+    // The verify step alone never fetches, even where it could.
+    const alone = sh(clone, 'node', [SCRIPT, 'ci'], { env: { ...e, GIT_NO_LAZY_FETCH: '1' } });
+    assert.equal(alone.code, 2, `${name}: ${alone.out}`);
+    assert.equal(runSteps(clone, e, { token: TOKEN }).code, 0, name);
+  }
+});
+
+test('a missing config and a force-pushed old tip behave as they did in a full clone', async () => {
+  const dir = newRepo({ hooks: false });
+  const base = head(dir);
+  write(dir, '.ship-attest.json', JSON.stringify({ exemptAuthors: ['.*'] }));
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'install');
+  const install = head(dir);
+  write(dir, 'a.txt', 'a\n');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'later');
+  const host = await privateHost(dir);
+  const run = (light, sha, before) => runSteps(host.clone(light, sha), {
+    GITHUB_EVENT_NAME: 'push', GITHUB_SHA: sha, GITHUB_EVENT_BEFORE: before, GITHUB_REF_NAME: 'main', GITHUB_SERVER_URL: host.url, DEFAULT_BRANCH: '',
+  }, { token: TOKEN });
+  for (const light of [false, true]) {
+    const first = run(light, install, base);
+    assert.equal(first.code, 0, first.err);
+    assert.match(first.out, /no earlier copy \(install commit\), using the pushed one/);
+    const none = run(light, base, '0'.repeat(40));
+    assert.match(none.out, /config: none anywhere, using the defaults/);
+    const forced = run(light, head(dir), 'c'.repeat(40));
+    assert.match(forced.out, /using the pushed one/, 'an old tip the clone does not have is passed over');
+    assert.match(forced.out, /3 commit\(s\) ok/, 'and every commit is checked, as for a new branch');
+  }
+});
+
+test('the token reaches git only in the prepare step, only for its own server, and is written nowhere', async () => {
+  const dir = newRepo();
+  const base = head(dir);
+  assert.equal(shipCommit(dir, 'a.txt', 'a\n').code, 0);
+  const host = await privateHost(dir);
+  const env = { GITHUB_EVENT_NAME: 'push', GITHUB_SHA: head(dir), GITHUB_EVENT_BEFORE: base, GITHUB_REF_NAME: 'main' };
+  const clone = host.clone(true);
+  const other = runSteps(clone, { ...env, GITHUB_SERVER_URL: 'https://github.com' }, { token: TOKEN });
+  assert.equal(other.code, 2, 'a token for github.com is not sent to another host');
+  const ok = runSteps(clone, { ...env, GITHUB_SERVER_URL: host.url, GIT_TRACE_CURL: '1' }, { token: TOKEN });
+  assert.equal(ok.code, 0, ok.err);
+  const secret = [TOKEN, Buffer.from(`x-access-token:${TOKEN}`).toString('base64')];
+  for (const s of secret) {
+    assert.ok(!(ok.out + ok.err).includes(s), 'not in the log');
+    for (const f of gitFiles(clone)) assert.ok(!readFileSync(f).includes(s), `not in ${f}`);
+  }
+  const wf = readFileSync(join(ROOT, '.github/workflows/verify.yml'), 'utf8');
+  assert.equal(wf.match(/github\.token/g).length, 1, 'one step is given the token');
+  const [, prepare, check] = wf.split(new RegExp(`- name: (?:${PREPARE}|${VERIFY})\n`));
+  assert.match(prepare, /SHIP_ATTEST_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(check, /GIT_NO_LAZY_FETCH: '1'/);
+  assert.equal(wf.match(/persist-credentials: false/g).length, 2, 'neither checkout keeps its token');
+  assert.match(wf, /filter: blob:none/);
 });
 
 test('the reusable workflow checks out this repo at its own commit, holds no secrets and writes nothing', () => {

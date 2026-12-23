@@ -34,6 +34,9 @@
  *   verify <rev-range>...               check commits (e.g. origin/dev..HEAD).
  *   report <base>..<tip>                verify, then print the /myship report line.
  *   ci                                  verify the range of a GitHub Actions event.
+ *   ci-prepare <config-out>             before `ci`, in a clone without file contents: write the
+ *                                       config from BEFORE the push, and fetch only the contents
+ *                                       `ci` reads. The one step that is given a token.
  *   --version                           prints `ship-attest <version>`
  *
  * WHAT IT IS NOT
@@ -81,7 +84,7 @@ import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSyn
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.3.7';
+export const VERSION = '1.3.8';
 /** The trailer contract this checker speaks. A repo's .ship-attest.json "major" must equal it. */
 export const MAJOR = 1;
 /** GitHub's own bot identity, e.g. `dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`.
@@ -310,11 +313,18 @@ function commitInfo(c) {
   return { parents: parents.trim() ? parents.trim().split(' ') : [], authorTs: Number(authorTs) * 1000, author: author.trim(), body };
 }
 
+/** The passing verdict of a commit the config exempts, whose contents are never read; otherwise null. */
+function exemption(c, info, cfg) {
+  if (cfg.enforceFrom !== null && info.authorTs < cfg.enforceFrom) return { c, ok: true, why: 'before enforceFrom' };
+  if (cfg.exemptRegexes.some((r) => r.test(info.author))) return { c, ok: true, why: `exempt author ${info.author}`, exempt: info.author };
+  return null;
+}
+
 export function verifyCommit(c, cfg) {
   const info = commitInfo(c);
   const short = c.slice(0, 10);
-  if (cfg.enforceFrom !== null && info.authorTs < cfg.enforceFrom) return { c, ok: true, why: 'before enforceFrom' };
-  if (cfg.exemptRegexes.some((r) => r.test(info.author))) return { c, ok: true, why: `exempt author ${info.author}`, exempt: info.author };
+  const exempt = exemption(c, info, cfg);
+  if (exempt) return exempt;
   const t = parseTrailer(info.body);
   if (t?.malformed) return { c, ok: false, why: `${short}: malformed trailer: ${t.malformed}` };
   if (info.parents.length > 1) {
@@ -410,6 +420,94 @@ export function ciRange(env = process.env) {
   throw new Error(`unsupported event: ${ev}`);
 }
 
+// ---------------------------------------------------------------- ci-prepare
+/** Give git the token for its server alone, through the environment: never in argv, never on disk. */
+function useToken() {
+  const token = process.env.SHIP_ATTEST_TOKEN;
+  delete process.env.SHIP_ATTEST_TOKEN;
+  if (!token) return;
+  const n = Number(process.env.GIT_CONFIG_COUNT || 0);
+  process.env[`GIT_CONFIG_KEY_${n}`] = `http.${process.env.GITHUB_SERVER_URL || 'https://github.com'}/.extraheader`;
+  process.env[`GIT_CONFIG_VALUE_${n}`] = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+  process.env.GIT_CONFIG_COUNT = String(n + 1);
+  process.env.GIT_TRACE_REDACT = '1';
+}
+
+/** Run `fn` with git told not to fetch what is missing, so absent means absent, not "the network failed". */
+function offline(fn) {
+  const before = process.env.GIT_NO_LAZY_FETCH;
+  process.env.GIT_NO_LAZY_FETCH = '1';
+  try { return fn(); } finally {
+    if (before === undefined) delete process.env.GIT_NO_LAZY_FETCH;
+    else process.env.GIT_NO_LAZY_FETCH = before;
+  }
+}
+
+/** The contents `diff-tree -p` reads for a commit: both sides of every changed file, from the trees alone. */
+function changedBlobs(c) {
+  const raw = git(['diff-tree', '--root', '--no-commit-id', '-r', '--raw', '-z', '--no-renames', '--no-abbrev', c]);
+  return [...raw.matchAll(/(?:^|\0):(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*(?=\0)/g)].flatMap(([, m1, m2, a, b]) =>
+    // A submodule's commit is not in this repo.
+    [[m1, a], [m2, b]].filter(([mode, id]) => mode !== '160000' && !ZERO.test(id)).map(([, id]) => id));
+}
+
+/** Fetch the given objects in one go. Anything still missing afterwards is an error, never a guess. */
+function fetchObjects(ids) {
+  const missing = () => offline(() => {
+    if (!ids.length) return [];
+    const out = git(['cat-file', '--batch-check'], { input: `${ids.join('\n')}\n` });
+    return out.split('\n').filter((l) => l.endsWith(' missing')).map((l) => l.split(' ')[0]);
+  });
+  const want = missing();
+  if (!want.length) return 0;
+  try {
+    git(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+      '--recurse-submodules=no', '--filter=blob:none', '--stdin', 'origin'], { input: `${want.join('\n')}\n` });
+  } catch (e) {
+    throw new Error(`could not fetch ${want.length} file(s) the check reads: ${e.stderr?.toString().trim() || e.message}`);
+  }
+  const still = missing();
+  if (still.length) throw new Error(`${still.length} file(s) the check reads are still missing after a fetch (${still[0]})`);
+  return want.length;
+}
+
+/** The config as it stood before this event: the PR base, the pre-push tip or the default branch. Only where
+ * none has one (the install commit itself) does the pushed config apply. Whether a commit has the file comes
+ * from its tree, which is always here, so a failed fetch can never look like "no config". */
+function earlierConfig() {
+  const { PR_BASE, GITHUB_EVENT_BEFORE, DEFAULT_BRANCH } = process.env;
+  const earlier = [PR_BASE, GITHUB_EVENT_BEFORE, DEFAULT_BRANCH && `refs/remotes/origin/${DEFAULT_BRANCH}`];
+  for (const ref of [...earlier, 'HEAD']) {
+    if (!ref || ZERO.test(ref)) continue;
+    // A force push's old tip is not in the clone, as in a full one.
+    if (!offline(() => gitOk(['rev-parse', '-q', '--verify', `${ref}^{commit}`]))) continue;
+    const entry = git(['ls-tree', '-z', '--full-tree', ref, '--', '.ship-attest.json']);
+    if (!entry) continue;
+    const id = entry.split(/\s/)[2];
+    fetchObjects([id]);
+    const from = ref === 'HEAD' ? 'no earlier copy (install commit), using the pushed one' : `from ${ref}`;
+    return { from, text: git(['cat-file', 'blob', id]) };
+  }
+  return { from: 'none anywhere, using the defaults', text: '{}\n' };
+}
+
+export function ciPrepare(out) {
+  const revs = offline(() => ciRange());
+  useToken();
+  process.env.GIT_TERMINAL_PROMPT = '0';
+  const { from, text } = earlierConfig();
+  writeFileSync(out, text);
+  process.env.SHIP_ATTEST_CONFIG = out;
+  const cfg = loadConfig();
+  checkMajor(cfg);
+  const commits = commitsIn(revs).map((c) => ({ c, info: commitInfo(c) })).filter(({ c, info }) => !exemption(c, info, cfg));
+  const single = commits.filter(({ info }) => info.parents.length < 2);
+  const fetched = fetchObjects([...new Set(single.flatMap(({ c }) => changedBlobs(c)))]);
+  // Which files a merge reads is git's to say, so do each merge here once and let git fetch them.
+  for (const { info } of commits) if (info.parents.length === 2) autoMergeTree(info.parents);
+  return { from, fetched };
+}
+
 // ---------------------------------------------------------------- report
 export function report(range) {
   const { results, bad } = verifyRevs([range]);
@@ -431,7 +529,8 @@ function arg(args, name) {
 export function main(argv, stdinText = '') {
   const [cmd, ...rest] = argv;
   try {
-    if (cmd !== '--version') checkMajor();
+    // ci-prepare checks the config it writes; the pushed one is not what judges this event.
+    if (cmd !== '--version' && cmd !== 'ci-prepare') checkMajor();
     switch (cmd) {
       case 'stage': {
         const { trailer } = stage({ findings: arg(rest, '--findings'), amend: rest.includes('--amend') });
@@ -472,11 +571,17 @@ export function main(argv, stdinText = '') {
         console.log(`ship-attest: ${results.length} commit(s) ok`);
         return 0;
       }
+      case 'ci-prepare': {
+        if (!rest[0]) throw new Error('usage: ci-prepare <config-out>');
+        const { from, fetched } = ciPrepare(rest[0]);
+        console.log(`config: ${from}\nfetched ${fetched} file(s) to check`);
+        return 0;
+      }
       case '--version':
         console.log(`ship-attest ${VERSION}`);
         return 0;
       default:
-        console.error('usage: ship-attest.mjs stage|pre-commit|commit-msg|pre-push|verify|report|ci|--version (see header)');
+        console.error('usage: ship-attest.mjs stage|pre-commit|commit-msg|pre-push|verify|report|ci|ci-prepare|--version (see header)');
         return 2;
     }
   } catch (e) {
