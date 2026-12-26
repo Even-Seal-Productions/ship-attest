@@ -394,6 +394,87 @@ test('clean merges need no attestation; a merge with its own changes does', () =
   assert.equal(verify(dir, `${base}..HEAD`).code, 0);
 });
 
+/** main and side both edit m.txt; leaves main checked out, mid-merge, m.txt resolved to main's own text.
+ * Nothing is then staged against HEAD, so lefthook runs no pre-commit command: the hook is taken away. */
+function mergeResolvedToOurs() {
+  const dir = newRepo();
+  assert.equal(shipCommit(dir, 'm.txt', 'base\n').code, 0);
+  git(dir, 'checkout', '-q', '-b', 'side');
+  assert.equal(shipCommit(dir, 'm.txt', 'side\n').code, 0);
+  git(dir, 'checkout', '-q', 'main');
+  assert.equal(shipCommit(dir, 'm.txt', 'main\n').code, 0);
+  assert.notEqual(sh(dir, 'git', ['merge', '-q', '--no-ff', 'side']).code, 0, 'the merge conflicts');
+  git(dir, 'checkout', '-q', '--ours', 'm.txt');
+  git(dir, 'add', 'm.txt');
+  assert.equal(git(dir, 'write-tree'), git(dir, 'rev-parse', 'HEAD^{tree}'));
+  rmSync(join(dir, '.git', 'test-hooks', 'pre-commit'));
+  return dir;
+}
+const trailerOf = (dir) => git(dir, 'show', '-s', '--format=%B', 'HEAD').match(/^Ship-Attest: .*$/m)?.[0];
+
+test("a conflicted merge resolved to its first parent's own tree gets the trailer of its stage", () => {
+  const dir = mergeResolvedToOurs();
+  const s = attest(dir, 'stage', '--findings', 'kept ours');
+  assert.equal(s.code, 0, s.err);
+  const r = sh(dir, 'git', ['commit', '-q', '-m', 'merge side']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(trailerOf(dir), s.out.trim());
+  assert.match(trailerOf(dir), /^Ship-Attest: v1 tree=\S+ findings=kept ours$/);
+  assert.equal(verify(dir, 'HEAD^..HEAD').code, 0);
+});
+
+test('the same merge without a stage gets no trailer and is refused at the push check', () => {
+  const dir = mergeResolvedToOurs();
+  assert.equal(sh(dir, 'git', ['commit', '-q', '-m', 'merge side']).code, 0);
+  assert.equal(trailerOf(dir), undefined);
+  const v = verify(dir, 'HEAD^..HEAD');
+  assert.equal(v.code, 1);
+  assert.match(v.err, /has no matching attestation/);
+});
+
+test('a stage made in one merge is not used by another merge, nor by an ordinary commit', () => {
+  // Abandoned, then the same tree reached by a merge nobody audited.
+  const dir = mergeResolvedToOurs();
+  assert.equal(attest(dir, 'stage', '--findings', 'none').code, 0);
+  git(dir, 'merge', '--abort');
+  git(dir, 'branch', 'other', 'side~1');
+  git(dir, 'checkout', '-q', 'other');
+  git(dir, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '--allow-empty', '-m', 'other');
+  git(dir, 'checkout', '-q', 'main');
+  const m = sh(dir, 'git', ['merge', '-q', '-s', 'ours', '-m', 'merge other', 'other']);
+  assert.equal(m.code, 0, m.err);
+  assert.equal(trailerOf(dir), undefined);
+
+  // Abandoned, then an ordinary commit with nothing staged: same tree, but not the merge that was audited.
+  const two = mergeResolvedToOurs();
+  assert.equal(attest(two, 'stage', '--findings', 'none').code, 0);
+  git(two, 'merge', '--abort');
+  const before = head(two);
+  const r = sh(two, 'git', ['commit', '-q', '--allow-empty', '-m', 'empty']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.err, /staged during a merge/);
+  assert.equal(head(two), before);
+});
+
+test('an unreadable stage is refused, not crashed on, even when the commit stages nothing', () => {
+  const dir = newRepo();
+  rmSync(join(dir, '.git', 'test-hooks', 'pre-commit'));
+  writeFileSync(join(dir, '.git', 'ship-attest-pending.json'), 'not json');
+  const r = sh(dir, 'git', ['commit', '-q', '--allow-empty', '-m', 'empty']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.err, /ship-attest: refused/);
+});
+
+test('an unclaimed merge stage does not cover a resolution changed after it', () => {
+  const dir = mergeResolvedToOurs();
+  assert.equal(attest(dir, 'stage', '--findings', 'none').code, 0);
+  write(dir, 'm.txt', 'edited after the stage\n');
+  git(dir, 'add', 'm.txt');
+  assert.equal(sh(dir, 'git', ['commit', '-q', '-m', 'merge side']).code, 0);
+  assert.equal(trailerOf(dir), undefined);
+  assert.equal(verify(dir, 'HEAD^..HEAD').code, 1);
+});
+
 test('.git/info/attributes, which nothing can override, means no merge passes without an attestation', () => {
   const dir = newRepo();
   const base = head(dir);

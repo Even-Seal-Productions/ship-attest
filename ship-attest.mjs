@@ -75,7 +75,8 @@
  *
  *   A commit that stages nothing (a message-only `commit --amend`, `--allow-empty`)
  *   runs no lefthook pre-commit command, so its stage arrives unclaimed: commit-msg
- *   accepts it when the tree being committed is HEAD's.
+ *   accepts it when the tree being committed is HEAD's. So does a conflicted merge
+ *   resolved to exactly HEAD's tree, if the stage was made in that same merge.
  *
  * Dependency-free: Node >= 18 and git >= 2.40 (patch-id --verbatim). No npm install.
  */
@@ -84,7 +85,7 @@ import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSyn
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.3.8';
+export const VERSION = '1.3.9';
 /** The trailer contract this checker speaks. A repo's .ship-attest.json "major" must equal it. */
 export const MAJOR = 1;
 /** GitHub's own bot identity, e.g. `dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`.
@@ -210,17 +211,18 @@ export function parseTrailer(message) {
   return { kind: m[1], id: m[2], findings: m[3].trim() };
 }
 
-function inMerge() {
-  return gitOk(['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+/** The commit being merged in, or null outside a merge. */
+function mergeHead() {
+  return gitOk(['rev-parse', '-q', '--verify', 'MERGE_HEAD']) ? gitLine(['rev-parse', 'MERGE_HEAD']) : null;
 }
 
 // ---------------------------------------------------------------- stage
 export function stage({ findings, amend = false }) {
   const f = cleanFindings(findings);
   const tree = indexTree();
-  const merge = inMerge();
+  const merging = mergeHead();
   let token;
-  if (merge) {
+  if (merging) {
     token = { kind: 'tree', id: tree };
   } else {
     let parent = null;
@@ -231,7 +233,7 @@ export function stage({ findings, amend = false }) {
     }
     token = { kind: 'patch', id: stagedPatchId(parent ? gitLine(['rev-parse', parent]) : null) };
   }
-  const record = { ...token, findings: f, tree, at: new Date().toISOString(), version: VERSION };
+  const record = { ...token, findings: f, tree, ...(merging && { mergeHead: merging }), at: new Date().toISOString(), version: VERSION };
   writeFileSync(tokenPath(), JSON.stringify(record, null, 2) + '\n');
   return { record, trailer: formatTrailer({ ...token, findings: f }) };
 }
@@ -272,23 +274,29 @@ const NO_STAGE =
 
 export function commitMsg(msgFile, now = Date.now()) {
   const tp = tokenPath();
+  const merging = mergeHead();
+  const unattestedMerge = { ok: true, note: 'merge commit: verified at push (a clean merge needs no attestation)' };
   if (!existsSync(tp)) {
-    if (inMerge()) return { ok: true, note: 'merge commit: verified at push (a clean merge needs no attestation)' };
+    if (merging) return unattestedMerge;
     throw new Refusal(NO_STAGE);
   }
   const token = readToken(tp);
   unlinkSync(tp); // one attempt per stage: used up here, whatever happens next
   const tree = indexTree(); // honours GIT_INDEX_FILE, i.e. what is being committed
   if (!token?.claimed) {
-    // `git merge` runs no pre-commit; a stage nobody claimed is not this merge's
-    if (inMerge()) return { ok: true, note: 'merge commit: verified at push (a clean merge needs no attestation)' };
     // lefthook skips its pre-commit commands when nothing is staged, so a commit of HEAD's own tree
-    // (a message-only amend, --allow-empty) never claims its stage. The tree match below still applies.
+    // (a message-only amend, --allow-empty, a conflicted merge resolved to our side) never claims its
+    // stage. The tree match below still applies.
     const headTree = gitOk(['rev-parse', '-q', '--verify', 'HEAD^{tree}']) ? gitLine(['rev-parse', 'HEAD^{tree}']) : null;
+    // `git merge` runs no pre-commit either, so a merge takes only a stage made in that same merge.
+    if (merging && !(token?.mergeHead === merging && token.tree === tree && tree === headTree)) return unattestedMerge;
     if (tree !== headTree) throw new Refusal(
       'the stage was not claimed by this commit attempt (no ship-attest pre-commit hook ran).\n'
       + '  Re-run ship-attest/install-repo.sh and `lefthook install`, then stage again.',
     );
+  }
+  if (token?.kind === 'tree' && !merging) {
+    throw new Refusal('the change was staged during a merge, and this commit is not one. Run stage again.');
   }
   if (expired(token, now)) {
     throw new Refusal(`the /myship stage is older than ${STAGE_TTL_MIN} min. Run stage again on the final index.`);
