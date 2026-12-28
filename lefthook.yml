@@ -3,8 +3,9 @@
 pre-commit:
   commands:
     # Required on every machine (house rule): brew install ggshield && ggshield auth login.
+    # gitleaks takes over while GitGuardian's monthly quota is used up: brew install gitleaks.
     secrets:
-      run: ggshield secret scan pre-commit
+      run: sh scripts/hooks/secret-scan.sh
     lint:
       run: node --check ship-attest.mjs && node --check templates/stub.mjs && bash -n install-repo.sh
     ship-attest:

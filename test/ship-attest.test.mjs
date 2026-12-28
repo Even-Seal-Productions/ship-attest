@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Alan Seales, Even Seal Productions
  * MIT License: see LICENSE.
  */
-// Tests for ship-attest.mjs, the repo stub, install-repo.sh and the reusable workflow's verify step. Run: node --test test/
+// Tests for ship-attest.mjs, the repo stub, install-repo.sh, the reusable workflow's verify step and this repo's secret scan. Run: node --test test/
 // Each test builds throwaway repos under the OS temp dir and drives REAL git commits
 // through a commit-msg hook that calls the script, so removing any check (the commit
 // gate, the content match, the merge rule, the push gate) turns a test red.
@@ -1223,4 +1223,41 @@ test('a repo-managed caller survives a re-install; --check still requires the @v
   assert.match(leak.out, /passes secrets/);
   writeFileSync(wf, own.replace('@v1', '@main'));
   assert.match(inst(dir, '--check').out, /does not call verify\.yml@v1/);
+});
+
+test('the secret scan uses GitGuardian, and gitleaks only while the monthly quota is used up', () => {
+  // The real script, with stand-in scanners on PATH that record how they were called.
+  const scan = (tools) => {
+    const bin = tmp('ship-attest-scan-');
+    for (const [name, body] of Object.entries(tools)) {
+      writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${join(bin, 'calls')}"\n${body}\n`);
+      chmodSync(join(bin, name), 0o755);
+    }
+    const r = spawnSync('/bin/sh', [join(ROOT, 'scripts/hooks/secret-scan.sh')], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin` } });
+    const calls = existsSync(join(bin, 'calls')) ? read(bin, 'calls').trim().split('\n') : [];
+    return { code: r.status, err: r.stderr, last: calls.at(-1) };
+  };
+  const ggshield = (quota, found = 0) => `[ "$1" = quota ] && printf '${quota}'\n[ "$1" = secret ] && exit ${found}\nexit 0`;
+  const left = (n) => `{"count": 1, "limit": 10000, "remaining": ${n}, "since": "2026-10-13"}`;
+  const GG = 'ggshield secret scan pre-commit';
+  const GL = 'gitleaks git --pre-commit --staged --redact --verbose --no-banner .';
+
+  for (const quota of [left(9000), left(10), '']) { // '' = the quota cannot be read
+    const r = scan({ ggshield: ggshield(quota), gitleaks: 'exit 0' });
+    assert.deepEqual([r.code, r.last], [0, GG], `quota: ${quota}`);
+  }
+  assert.equal(scan({ ggshield: ggshield(left(9000), 1) }).code, 1, 'a GitGuardian finding fails the commit');
+  for (const quota of [left(0), '{\\n  "count": 1,\\n  "remaining": 0\\n}\\n']) {
+    const r = scan({ ggshield: ggshield(quota), gitleaks: 'exit 0' });
+    assert.deepEqual([r.code, r.last], [0, GL], `quota: ${quota}`);
+    assert.match(r.err, /scanning with gitleaks/);
+  }
+  assert.equal(scan({ ggshield: ggshield(left(0)), gitleaks: 'exit 1' }).code, 1, 'a gitleaks finding fails the commit');
+  const blocked = [[{ ggshield: ggshield(left(0)) }, /brew install gitleaks/], [{}, /brew install ggshield/], [{ ggshield: 'exit 3' }, /ggshield auth login/]];
+  for (const [tools, hint] of blocked) {
+    const r = scan(tools);
+    assert.equal(r.code, 1);
+    assert.match(r.err, hint);
+  }
+  assert.match(readFileSync(join(ROOT, 'lefthook.yml'), 'utf8'), /^ +run: sh scripts\/hooks\/secret-scan\.sh$/m, 'the hook runs the script');
 });
